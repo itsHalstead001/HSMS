@@ -377,6 +377,37 @@ CREATE TABLE IF NOT EXISTS attendance (
     REFERENCES members (id) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS attendance_fines (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  absence_meeting_id BIGINT UNSIGNED NOT NULL,
+  member_id BIGINT UNSIGNED NOT NULL,
+  subgroup_code CHAR(1) NOT NULL,
+  amount DECIMAL(12,2) NOT NULL DEFAULT 200.00,
+  status ENUM('unpaid', 'paid', 'voided') NOT NULL DEFAULT 'unpaid',
+  paid_meeting_id BIGINT UNSIGNED NULL,
+  assessed_by BIGINT UNSIGNED NULL,
+  paid_by BIGINT UNSIGNED NULL,
+  paid_at DATETIME NULL,
+  voided_at DATETIME NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_attendance_fine_assessment (absence_meeting_id, member_id),
+  KEY idx_attendance_fines_due (subgroup_code, status, absence_meeting_id),
+  CONSTRAINT fk_attendance_fine_attendance
+    FOREIGN KEY (absence_meeting_id, member_id)
+    REFERENCES attendance (meeting_id, member_id) ON DELETE CASCADE,
+  CONSTRAINT fk_attendance_fine_subgroup
+    FOREIGN KEY (subgroup_code) REFERENCES subgroups (code) ON DELETE RESTRICT,
+  CONSTRAINT fk_attendance_fine_paid_meeting
+    FOREIGN KEY (paid_meeting_id) REFERENCES meetings (id) ON DELETE SET NULL,
+  CONSTRAINT fk_attendance_fine_assessed_user
+    FOREIGN KEY (assessed_by) REFERENCES users (id) ON DELETE SET NULL,
+  CONSTRAINT fk_attendance_fine_paid_user
+    FOREIGN KEY (paid_by) REFERENCES users (id) ON DELETE SET NULL,
+  CONSTRAINT chk_attendance_fine_amount CHECK (amount > 0)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS documents (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   title VARCHAR(180) NOT NULL,

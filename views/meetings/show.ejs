@@ -44,7 +44,7 @@
 
               <select
                 id="att-<%= member.id %>"
-                name="attendance[<%= member.id %>]"
+                name="attendance[member_<%= member.id %>]"
                 required
               >
                 <% ['present', 'absent', 'excused'].forEach((status) => { %>
