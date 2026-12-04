@@ -2,6 +2,8 @@ require('dotenv').config();
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 const express = require('express');
 const session = require('express-session');
 const MySQLSessionStore = require('./src/mysql-session-store');
@@ -23,6 +25,13 @@ const {
 const { createSubgroupCashbookSummaries } = require('./src/subgroup-cashbook');
 const { reportPeriods, getReportPeriod } = require('./src/report-period');
 const { formatMemberContributionSms, sendGalatextSms } = require('./src/member-notification');
+const { registrationFeeStatus } = require('./src/registration-fee');
+const { nextExpenseApprovalState } = require('./src/subgroup-expense');
+const {
+  maximumLoanCents,
+  loanAmountWithinSavingsLimit,
+  formattedMaximumLoan
+} = require('./src/loan-eligibility');
 const {
   DEFAULT_ABSENCE_FINE_AMOUNT,
   attendanceStatusAllowsFinancialEntries,
@@ -30,6 +39,7 @@ const {
 } = require('./src/attendance');
 
 const app = express();
+const execFileAsync = promisify(execFile);
 const port = Number(process.env.PORT || 3001);
 const roles = {
   chairperson: 'Chairperson',
@@ -42,6 +52,7 @@ const roles = {
 const subgroupCodes = ['A', 'B', 'C', 'D'];
 const uploadDirectory = path.resolve(process.env.UPLOAD_DIR || 'storage/documents');
 const maxUploadBytes = Number(process.env.MAX_UPLOAD_MB || 10) * 1024 * 1024;
+const maxReceiptTextLength = 10000;
 fs.mkdirSync(uploadDirectory, { recursive: true });
 
 if (process.env.NODE_ENV === 'production' && (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32)) {
@@ -271,6 +282,11 @@ async function ensureWeeklyMeetings() {
   const firstDate = nextThursdayDate();
   for (let week = 0; week < 8; week += 1) {
     const occurrence = addWeeks(firstDate, week);
+    const [cancelled] = await db.pool.execute(
+      'SELECT meeting_date FROM meeting_occurrence_cancellations WHERE meeting_date = ?',
+      [occurrence]
+    );
+    if (cancelled.length) continue;
     const [existing] = await db.pool.execute(
       'SELECT id FROM meetings WHERE DATE(meeting_date) = ? LIMIT 1',
       [occurrence]
@@ -285,6 +301,15 @@ async function ensureWeeklyMeetings() {
   }
 }
 
+async function cancelWeeklyMeetingOccurrence(connection, meetingId, userId) {
+  await connection.execute(
+    `INSERT IGNORE INTO meeting_occurrence_cancellations (meeting_date, cancelled_by)
+     SELECT DATE(meeting_date), ? FROM meetings
+     WHERE id = ? AND meeting_date > CURRENT_DATE AND WEEKDAY(meeting_date) = 3`,
+    [userId, meetingId]
+  );
+}
+
 async function meetingCashTotals(executor, meetingId) {
   const [rows] = await executor.execute(
     `SELECT transaction_type, COALESCE(SUM(amount), 0) AS total
@@ -295,14 +320,15 @@ async function meetingCashTotals(executor, meetingId) {
   return Object.fromEntries(rows.map((row) => [row.transaction_type, row.total]));
 }
 
-async function syncMemberContribution(connection, meetingId, memberId, category, amount, memberName, userId) {
+async function syncMemberContribution(connection, meetingId, memberId, category, amount, memberName, userId, accountId) {
   const [existing] = await connection.execute(
     `SELECT t.id AS transaction_id, t.amount, c.id AS contribution_id
      FROM transactions t LEFT JOIN contributions c ON c.transaction_id = t.id
      WHERE t.meeting_id = ? AND t.related_id = ? AND t.transaction_type = ?
+       AND t.account_id = ?
        AND t.is_voided = FALSE
      ORDER BY t.id FOR UPDATE`,
-    [meetingId, memberId, category]
+    [meetingId, memberId, category, accountId]
   );
   const cents = toCents(amount);
   if (cents === 0) {
@@ -314,13 +340,13 @@ async function syncMemberContribution(connection, meetingId, memberId, category,
   if (existing.length) {
     const [primary, ...duplicates] = existing;
     await connection.execute(
-      'UPDATE transactions SET amount = ?, created_by = ? WHERE id = ?',
-      [fromCents(cents), userId, primary.transaction_id]
+      'UPDATE transactions SET amount = ?, created_by = ?, account_id = ? WHERE id = ?',
+      [fromCents(cents), userId, accountId, primary.transaction_id]
     );
     if (primary.contribution_id) {
       await connection.execute(
-        'UPDATE contributions SET amount = ? WHERE id = ?',
-        [fromCents(cents), primary.contribution_id]
+        'UPDATE contributions SET amount = ?, account_id = ? WHERE id = ?',
+        [fromCents(cents), accountId, primary.contribution_id]
       );
     }
     for (const duplicate of duplicates) {
@@ -331,14 +357,14 @@ async function syncMemberContribution(connection, meetingId, memberId, category,
 
   const [ledger] = await connection.execute(
     `INSERT INTO transactions
-     (transaction_type, amount, transaction_date, description, related_id, meeting_id, created_by)
-     VALUES (?, ?, NOW(), ?, ?, ?, ?)`,
-    [category, fromCents(cents), `${category[0].toUpperCase()}${category.slice(1)} — ${memberName}`, memberId, meetingId, userId]
+     (transaction_type, amount, transaction_date, description, related_id, account_id, meeting_id, created_by)
+     VALUES (?, ?, NOW(), ?, ?, ?, ?, ?)`,
+    [category, fromCents(cents), `${category[0].toUpperCase()}${category.slice(1)} — ${memberName}`, memberId, accountId, meetingId, userId]
   );
   await connection.execute(
-    `INSERT INTO contributions (member_id, amount, category, contribution_date, transaction_id)
-     VALUES (?, ?, ?, NOW(), ?)`,
-    [memberId, fromCents(cents), category, ledger.insertId]
+    `INSERT INTO contributions (member_id, account_id, amount, category, contribution_date, transaction_id)
+     VALUES (?, ?, ?, ?, NOW(), ?)`,
+    [memberId, accountId, fromCents(cents), category, ledger.insertId]
   );
 }
 
@@ -386,16 +412,16 @@ async function recalculateLoanAfterRepaymentChanges(connection, loanId) {
   );
 }
 
-async function syncMemberLoanReturn(connection, meetingId, memberId, amount, userId) {
+async function syncMemberLoanReturn(connection, meetingId, accountId, memberId, amount, userId) {
   const [existing] = await connection.execute(
     `SELECT lr.id, lr.loan_id, lr.transaction_id
      FROM loan_repayments lr
      JOIN loans l ON l.id = lr.loan_id
      JOIN transactions t ON t.id = lr.transaction_id
-     WHERE lr.meeting_id = ? AND l.member_id = ? AND t.transaction_type = 'loan_return'
+     WHERE lr.meeting_id = ? AND l.account_id = ? AND t.transaction_type = 'loan_return'
        AND t.is_voided = FALSE
      ORDER BY lr.id FOR UPDATE`,
-    [meetingId, memberId]
+    [meetingId, accountId]
   );
   const affectedLoanIds = new Set(existing.map((row) => String(row.loan_id)));
   for (const row of existing) {
@@ -409,9 +435,9 @@ async function syncMemberLoanReturn(connection, meetingId, memberId, amount, use
   if (remainingCents === 0) return;
   const [loans] = await connection.execute(
     `SELECT id, balance FROM loans
-     WHERE member_id = ? AND status = 'active' AND balance > 0
+     WHERE account_id = ? AND status = 'active' AND balance > 0
      ORDER BY application_date, id FOR UPDATE`,
-    [memberId]
+    [accountId]
   );
   const outstandingCents = loans.reduce((total, loan) => total + toCents(loan.balance), 0);
   if (remainingCents > outstandingCents) {
@@ -432,15 +458,15 @@ async function applyAttendanceFinancialRules(connection, meetingId, member, stat
   if (status === 'absent') {
     const [existingFines] = await connection.execute(
       `SELECT id, status FROM attendance_fines
-       WHERE absence_meeting_id = ? AND member_id = ? FOR UPDATE`,
-      [meetingId, member.id]
+       WHERE absence_meeting_id = ? AND account_id = ? FOR UPDATE`,
+      [meetingId, member.account_id]
     );
     if (!existingFines.length) {
       await connection.execute(
         `INSERT INTO attendance_fines
-         (absence_meeting_id, member_id, subgroup_code, amount, assessed_by)
-         VALUES (?, ?, ?, ?, ?)`,
-        [meetingId, member.id, subgroupCode, DEFAULT_ABSENCE_FINE_AMOUNT, userId]
+         (absence_meeting_id, member_id, account_id, subgroup_code, amount, assessed_by)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [meetingId, member.id, member.account_id, subgroupCode, DEFAULT_ABSENCE_FINE_AMOUNT, userId]
       );
     } else if (existingFines[0].status === 'voided') {
       await connection.execute(
@@ -454,14 +480,14 @@ async function applyAttendanceFinancialRules(connection, meetingId, member, stat
     const [records] = await connection.execute(
       `SELECT fine, social, savings, loan_return
        FROM subgroup_member_meeting_records
-       WHERE meeting_id = ? AND member_id = ? AND subgroup_code = ? FOR UPDATE`,
-      [meetingId, member.id, subgroupCode]
+       WHERE meeting_id = ? AND account_id = ? AND subgroup_code = ? FOR UPDATE`,
+      [meetingId, member.account_id, subgroupCode]
     );
     const [[paidFines]] = await connection.execute(
       `SELECT COALESCE(SUM(amount), 0) AS amount
        FROM attendance_fines
-       WHERE member_id = ? AND paid_meeting_id = ? AND status = 'paid'`,
-      [member.id, meetingId]
+       WHERE account_id = ? AND paid_meeting_id = ? AND status = 'paid'`,
+      [member.account_id, meetingId]
     );
     const retainedFine = fromCents(toCents(paidFines.amount));
     if (records.length && (
@@ -472,10 +498,10 @@ async function applyAttendanceFinancialRules(connection, meetingId, member, stat
     )) {
       await connection.execute(
         `INSERT INTO subgroup_member_meeting_revisions
-         (meeting_id, member_id, subgroup_code, fine, social, savings, loan_return, changed_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (meeting_id, member_id, account_id, subgroup_code, fine, social, savings, loan_return, changed_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          meetingId, member.id, subgroupCode, records[0].fine, records[0].social,
+          meetingId, member.id, member.account_id, subgroupCode, records[0].fine, records[0].social,
           records[0].savings, records[0].loan_return, userId
         ]
       );
@@ -484,20 +510,20 @@ async function applyAttendanceFinancialRules(connection, meetingId, member, stat
       await syncMemberContribution(
         connection, meetingId, member.id, category,
         category === 'fine' ? retainedFine : '0.00',
-        member.full_name, userId
+        member.full_name, userId, member.account_id
       );
     }
-    await syncMemberLoanReturn(connection, meetingId, member.id, '0.00', userId);
+    await syncMemberLoanReturn(connection, meetingId, member.account_id, member.id, '0.00', userId);
 
     if (records.length) {
       await connection.execute(
         `UPDATE subgroup_member_meeting_records
          SET fine = ?, social = 0.00, savings = 0.00, loan_return = 0.00, updated_by = ?
-         WHERE meeting_id = ? AND member_id = ? AND subgroup_code = ?`,
-        [retainedFine, userId, meetingId, member.id, subgroupCode]
+         WHERE meeting_id = ? AND account_id = ? AND subgroup_code = ?`,
+        [retainedFine, userId, meetingId, member.account_id, subgroupCode]
       );
       await connection.execute(
-        `INSERT INTO subgroup_cashbook_submissions (meeting_id, subgroup_code, pending_changes)
+        `INSERT INTO subgroup_cashbook_submissions         (meeting_id, subgroup_code, pending_changes)
          VALUES (?, ?, TRUE)
          ON DUPLICATE KEY UPDATE pending_changes = TRUE`,
         [meetingId, subgroupCode]
@@ -508,8 +534,8 @@ async function applyAttendanceFinancialRules(connection, meetingId, member, stat
 
   await connection.execute(
     `UPDATE attendance_fines SET status = 'voided', voided_at = NOW()
-     WHERE absence_meeting_id = ? AND member_id = ? AND status = 'unpaid'`,
-    [meetingId, member.id]
+     WHERE absence_meeting_id = ? AND account_id = ? AND status = 'unpaid'`,
+    [meetingId, member.account_id]
   );
 }
 
@@ -523,9 +549,14 @@ async function subgroupMeetingTotals(executor, meetingId, subgroupCode) {
   const [[loans]] = await executor.execute(
     `SELECT COALESCE(SUM(t.amount), 0) AS loan_taken FROM transactions t
      JOIN loans l ON l.id = t.related_id
-     JOIN members m ON m.id = l.member_id
+     JOIN member_accounts ma ON ma.id = l.account_id
      WHERE t.meeting_id = ? AND t.transaction_type = 'loan_disbursement'
-       AND t.is_voided = FALSE AND m.subgroup_code = ?`,
+       AND t.is_voided = FALSE AND ma.subgroup_code = ?`,
+    [meetingId, subgroupCode]
+  );
+  const [[expenses]] = await executor.execute(
+    `SELECT COALESCE(SUM(amount), 0) AS expenses FROM subgroup_expenses
+     WHERE meeting_id = ? AND subgroup_code = ? AND status = 'approved'`,
     [meetingId, subgroupCode]
   );
   return {
@@ -533,7 +564,8 @@ async function subgroupMeetingTotals(executor, meetingId, subgroupCode) {
     social: fromCents(toCents(collections.social)),
     savings: fromCents(toCents(collections.savings)),
     loan_return: fromCents(toCents(collections.loan_return)),
-    loan_taken: fromCents(toCents(loans.loan_taken))
+    loan_taken: fromCents(toCents(loans.loan_taken)),
+    expenses: fromCents(toCents(expenses.expenses))
   };
 }
 
@@ -604,8 +636,8 @@ async function recordLoanRepayment(connection, loan, amount, meetingId, userId) 
   const amountCents = toCents(amount);
   const loanType = meetingId ? 'loan_return' : 'loan_repayment';
   const [ledger] = await connection.execute(
-    'INSERT INTO transactions (transaction_type, amount, transaction_date, description, related_id, meeting_id, created_by) VALUES (?, ?, NOW(), ?, ?, ?, ?)',
-    [loanType, amount, `Loan return — ${loan.id}`, loan.id, meetingId, userId]
+    'INSERT INTO transactions (transaction_type, amount, transaction_date, description, related_id, account_id, meeting_id, created_by) VALUES (?, ?, NOW(), ?, ?, ?, ?, ?)',
+    [loanType, amount, `Loan return — ${loan.id}`, loan.id, loan.account_id, meetingId, userId]
   );
   await connection.execute(
     'INSERT INTO loan_repayments (loan_id, amount, repayment_date, transaction_id, meeting_id) VALUES (?, ?, NOW(), ?, ?)',
@@ -641,23 +673,65 @@ async function disburseLoan(connection, loanId, meetingId, userId, requiredSubgr
   const [loans] = await connection.execute(
     `SELECT
       l.*,
-      m.subgroup_code,
+      ma.subgroup_code,
       m.full_name,
-      m.phone
+      m.phone,
+      m.registration_fee_paid,
+      m.registration_fee_due
     FROM loans l
     JOIN members m ON m.id = l.member_id
+    JOIN member_accounts ma ON ma.id = l.account_id
     WHERE l.id = ?
     FOR UPDATE`,
     [loanId]
   );
   const loan = loans[0];
   if (!loan || loan.status !== 'approved') throw new Error('Only approved loans can be disbursed.');
+  if (!registrationFeeStatus(loan.registration_fee_paid, loan.registration_fee_due).complete) {
+    throw new Error('Complete the member’s registration fee before disbursing a loan.');
+  }
   if (requiredSubgroup && loan.subgroup_code !== requiredSubgroup) {
     throw Object.assign(new Error('This loan does not belong to your subgroup.'), { status: 404 });
   }
   // Every loan must be funded by the member's own subgroup.
 
 const subgroupCode = loan.subgroup_code;
+
+const [memberLocks] = await connection.execute(
+  'SELECT id FROM members WHERE id = ? FOR UPDATE',
+  [loan.member_id]
+);
+if (!memberLocks.length) throw new Error('That member could not be found.');
+const [[activeLoan]] = await connection.execute(
+  `SELECT id FROM loans
+   WHERE member_id = ? AND id <> ? AND status = 'active' AND balance > 0
+   LIMIT 1 FOR UPDATE`,
+  [loan.member_id, loan.id]
+);
+if (activeLoan) throw new Error('This member must clear their existing loan before receiving another loan.');
+const [[sameWeekDisbursement]] = await connection.execute(
+  `SELECT t.id FROM transactions t
+   JOIN loans previous_loan ON previous_loan.id = t.related_id
+   JOIN meetings previous_meeting ON previous_meeting.id = t.meeting_id
+   JOIN meetings current_meeting ON current_meeting.id = ?
+   WHERE previous_loan.member_id = ?
+     AND t.transaction_type = 'loan_disbursement' AND t.is_voided = FALSE
+     AND DATE_SUB(DATE(previous_meeting.meeting_date), INTERVAL WEEKDAY(previous_meeting.meeting_date) DAY)
+       = DATE_SUB(DATE(current_meeting.meeting_date), INTERVAL WEEKDAY(current_meeting.meeting_date) DAY)
+   LIMIT 1 FOR UPDATE`,
+  [meetingId, loan.member_id]
+);
+if (sameWeekDisbursement) throw new Error('This member has already received a loan in this Monday–Sunday meeting week.');
+const [[accountSavings]] = await connection.execute(
+  `SELECT COALESCE(SUM(amount), 0) AS savings
+   FROM transactions WHERE account_id = ? AND transaction_type = 'savings'
+     AND is_voided = FALSE`,
+  [loan.account_id]
+);
+const maxLoanCents = maximumLoanCents(accountSavings.savings);
+if (!loanAmountWithinSavingsLimit(loan.amount, accountSavings.savings)) {
+  throw new Error(`The requested loan exceeds this account’s maximum of KES ${fromCents(maxLoanCents)} (three times its savings).`);
+}
 
 if (!subgroupCodes.includes(subgroupCode)) {
   throw new Error(
@@ -697,6 +771,12 @@ const [[collections]] = await connection.execute(
    WHERE subgroup_code = ?`,
   [subgroupCode]
 );
+const [[approvedExpenses]] = await connection.execute(
+  `SELECT COALESCE(SUM(amount), 0) AS total_expenses
+   FROM subgroup_expenses
+   WHERE subgroup_code = ? AND status = 'approved'`,
+  [subgroupCode]
+);
 
 // Calculate previous loan disbursements
 // belonging to this subgroup.
@@ -710,14 +790,14 @@ const [[disbursements]] = await connection.execute(
    JOIN loans l
      ON l.id = t.related_id
 
-   JOIN members m
-     ON m.id = l.member_id
+   JOIN member_accounts ma
+     ON ma.id = l.account_id
 
    WHERE t.transaction_type = 'loan_disbursement'
 
      AND t.is_voided = FALSE
 
-     AND m.subgroup_code = ?`,
+     AND ma.subgroup_code = ?`,
   [subgroupCode]
 );
 
@@ -731,6 +811,7 @@ const subgroupOpening = toCents(
 const subgroupCollections = toCents(
   collections.total_collections
 );
+const subgroupExpenses = toCents(approvedExpenses.total_expenses);
 
 const subgroupDisbursed = toCents(
   disbursements.total_disbursed
@@ -739,6 +820,7 @@ const subgroupDisbursed = toCents(
 const subgroupAvailable =
   subgroupOpening +
   subgroupCollections -
+  subgroupExpenses -
   subgroupDisbursed;
 
 if (subgroupAvailable < 0) {
@@ -780,9 +862,9 @@ if (requestedLoan > subgroupAvailable) {
   );
   await connection.execute(
     `INSERT INTO transactions
-     (transaction_type, amount, transaction_date, description, related_id, meeting_id, created_by)
-     VALUES (?, ?, NOW(), ?, ?, ?, ?)`,
-    ['loan_disbursement', loan.amount, `Loan disbursement — ${loan.id}`, loan.id, meetingId, userId]
+     (transaction_type, amount, transaction_date, description, related_id, account_id, meeting_id, created_by)
+     VALUES (?, ?, NOW(), ?, ?, ?, ?, ?)`,
+    ['loan_disbursement', loan.amount, `Loan disbursement — ${loan.id}`, loan.id, loan.account_id, meetingId, userId]
   );
   if (subgroupCodes.includes(loan.subgroup_code)) {
     await connection.execute(
@@ -1046,7 +1128,9 @@ app.get('/dashboard', requireAuth, asyncRoute(async (req, res) => {
   await ensureWeeklyMeetings();
   const role = req.session.user.role;
   const memberCountQuery = ['subgroup_chairperson', 'subgroup_secretary'].includes(role)
-    ? "SELECT COUNT(*) AS total FROM members WHERE status = 'active' AND subgroup_code = ?"
+    ? `SELECT COUNT(DISTINCT m.id) AS total FROM member_accounts ma
+       JOIN members m ON m.id = ma.member_id
+       WHERE m.status = 'active' AND ma.subgroup_code = ?`
     : "SELECT COUNT(*) AS total FROM members WHERE status = 'active'";
   const [[memberCount]] = await db.pool.execute(
     memberCountQuery,
@@ -1100,12 +1184,19 @@ app.get('/members', allowRoles('chairperson', 'secretary', 'treasurer', 'subgrou
   const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
   const isSubgroupScoped = ['subgroup_chairperson', 'subgroup_secretary'].includes(req.session.user.role);
   const canViewFinancialData = ['chairperson', 'treasurer', 'subgroup_chairperson'].includes(req.session.user.role);
-  const subgroupFilter = isSubgroupScoped ? 'm.subgroup_code = ? AND' : '';
+  const subgroupFilter = isSubgroupScoped
+    ? 'EXISTS (SELECT 1 FROM member_accounts scoped WHERE scoped.member_id = m.id AND scoped.subgroup_code = ?) AND'
+    : '';
   const searchParameters = [search, search, search, search];
   const [members] = await db.pool.execute(
-    `SELECT m.id, m.full_name, m.phone, m.email, m.join_date, m.status, m.subgroup_code, s.name AS subgroup_name${canViewFinancialData ? ', m.registration_fee_paid' : ''}
-     FROM members m LEFT JOIN subgroups s ON s.code = m.subgroup_code
+    `SELECT m.id, m.full_name, m.phone, m.email, m.join_date, m.status,
+       GROUP_CONCAT(DISTINCT a.subgroup_code ORDER BY a.subgroup_code SEPARATOR ', ') AS subgroup_code,
+       GROUP_CONCAT(DISTINCT s.name ORDER BY s.code SEPARATOR ', ') AS subgroup_name${canViewFinancialData ? ', m.registration_fee_paid' : ''}
+     FROM members m
+     LEFT JOIN member_accounts a ON a.member_id = m.id
+     LEFT JOIN subgroups s ON s.code = a.subgroup_code
      WHERE ${subgroupFilter} (? = '' OR m.full_name LIKE CONCAT('%', ?, '%') OR m.phone LIKE CONCAT('%', ?, '%') OR m.email LIKE CONCAT('%', ?, '%'))
+     GROUP BY m.id
      ORDER BY m.status = 'active' DESC, m.full_name ASC`,
     isSubgroupScoped ? [req.session.user.subgroupCode, ...searchParameters] : searchParameters
   );
@@ -1130,15 +1221,28 @@ app.post('/members', allowRoles('chairperson', 'secretary'), asyncRoute(async (r
   const address = typeof req.body.address === 'string' ? req.body.address.trim().slice(0, 500) : '';
   const subgroupCode = subgroupCodes.includes(req.body.subgroup_code) ? req.body.subgroup_code : null;
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Enter a valid email address.');
-  if (!subgroupCode) throw new Error('Assign the member to subgroup A, B, C or D.');
   const joinDate = dateValue(req.body.join_date || new Date().toISOString().slice(0, 10), 'Join date');
   const fee = positiveMoney(req.body.registration_fee || '0.00', 'Registration fee');
+  const requiredFee = positiveMoney(await setting('registration_fee', '0.00'), 'Required registration fee');
+  const feeStatus = registrationFeeStatus(fee, requiredFee);
+  if (toCents(fee) > toCents(requiredFee)) throw new Error('The registration payment cannot exceed the group-required fee.');
+  if (feeStatus.complete && !subgroupCode) throw new Error('Assign the member to subgroup A, B, C or D.');
+  if (!feeStatus.complete && subgroupCode) throw new Error('A member can only be assigned to a subgroup after the full registration fee is paid.');
 
   const memberId = await transaction(async (connection) => {
     const [result] = await connection.execute(
-      'INSERT INTO members (full_name, phone, email, address, subgroup_code, join_date, registration_fee_paid) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [fullName, phone || null, email || null, address || null, subgroupCode, joinDate, fee]
+      `INSERT INTO members
+       (full_name, phone, email, address, subgroup_code, join_date, registration_fee_paid, registration_fee_due)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [fullName, phone || null, email || null, address || null, subgroupCode, joinDate, fee, requiredFee]
     );
+    if (subgroupCode) {
+      await connection.execute(
+        `INSERT INTO member_accounts (member_id, subgroup_code, account_number, account_label)
+         VALUES (?, ?, 1, '1')`,
+        [result.insertId, subgroupCode]
+      );
+    }
     if (Number(fee) > 0) {
       const [ledger] = await connection.execute(
         'INSERT INTO transactions (transaction_type, amount, transaction_date, description, related_id, created_by) VALUES (?, ?, NOW(), ?, ?, ?)',
@@ -1151,50 +1255,180 @@ app.post('/members', allowRoles('chairperson', 'secretary'), asyncRoute(async (r
     }
     return result.insertId;
   });
-  redirectNotice(res, `/members/${memberId}`, 'Member registered successfully.');
+  redirectNotice(
+    res,
+    `/members/${memberId}`,
+    feeStatus.complete
+      ? 'Member registered successfully.'
+      : 'Member registered. Complete the remaining registration fee before assigning a subgroup or recording other financial activity.'
+  );
 }));
 
 app.get('/members/:id', allowRoles('chairperson', 'secretary', 'treasurer', 'subgroup_chairperson', 'subgroup_secretary'), asyncRoute(async (req, res) => {
   const isSubgroupScoped = ['subgroup_chairperson', 'subgroup_secretary'].includes(req.session.user.role);
   const canViewFinancialData = ['chairperson', 'treasurer', 'subgroup_chairperson'].includes(req.session.user.role);
+  const canCollectRegistrationFee = ['chairperson', 'treasurer', 'secretary'].includes(req.session.user.role);
+  const canManageAccounts = ['chairperson', 'secretary'].includes(req.session.user.role);
   const memberColumns = canViewFinancialData
     ? 'm.*'
-    : 'm.id, m.full_name, m.phone, m.email, m.address, m.join_date, m.status, m.subgroup_code';
+    : canCollectRegistrationFee
+      ? 'm.id, m.full_name, m.phone, m.email, m.address, m.join_date, m.status, m.subgroup_code, m.registration_fee_paid, m.registration_fee_due'
+      : 'm.id, m.full_name, m.phone, m.email, m.address, m.join_date, m.status, m.subgroup_code, (m.registration_fee_paid >= m.registration_fee_due) AS registration_fee_complete';
   const [members] = await db.pool.execute(
-    `SELECT ${memberColumns}, s.name AS subgroup_name FROM members m
-     LEFT JOIN subgroups s ON s.code = m.subgroup_code
-     WHERE m.id = ?${isSubgroupScoped ? ' AND m.subgroup_code = ?' : ''}`,
+    `SELECT ${memberColumns}, GROUP_CONCAT(DISTINCT s.name ORDER BY s.code SEPARATOR ', ') AS subgroup_name
+     FROM members m LEFT JOIN member_accounts a ON a.member_id = m.id
+     LEFT JOIN subgroups s ON s.code = a.subgroup_code
+     WHERE m.id = ?${isSubgroupScoped ? ` AND EXISTS (
+       SELECT 1 FROM member_accounts scoped
+       WHERE scoped.member_id = m.id AND scoped.subgroup_code = ?
+     )` : ''}
+     GROUP BY m.id`,
     isSubgroupScoped ? [req.params.id, req.session.user.subgroupCode] : [req.params.id]
   );
   if (!members.length) return res.status(404).render('error', { title: 'Member not found', message: 'That member could not be found.' });
+  const [accounts] = await db.pool.execute(
+    `SELECT a.id, a.subgroup_code, a.account_number, a.account_label, s.name AS subgroup_name
+     FROM member_accounts a JOIN subgroups s ON s.code = a.subgroup_code
+     WHERE a.member_id = ?${isSubgroupScoped ? ' AND a.subgroup_code = ?' : ''}
+     ORDER BY a.subgroup_code, a.account_number`,
+    isSubgroupScoped ? [req.params.id, req.session.user.subgroupCode] : [req.params.id]
+  );
+  const [subgroups] = canManageAccounts
+    ? await db.pool.execute('SELECT code, name FROM subgroups ORDER BY code')
+    : [[]];
+  members[0].registration_fee_complete = members[0].registration_fee_paid === undefined
+    ? Boolean(members[0].registration_fee_complete)
+    : registrationFeeStatus(
+      members[0].registration_fee_paid,
+      members[0].registration_fee_due
+    ).complete;
   let contributions = [];
   let loans = [];
   if (canViewFinancialData) {
     [contributions] = await db.pool.execute(
       `SELECT c.amount, c.contribution_date, t.transaction_type
        FROM contributions c JOIN transactions t ON t.id = c.transaction_id
-       WHERE c.member_id = ? AND t.is_voided = FALSE ORDER BY c.contribution_date DESC LIMIT 20`,
-      [req.params.id]
+       LEFT JOIN member_accounts a ON a.id = c.account_id
+       WHERE c.member_id = ? AND t.is_voided = FALSE
+         ${isSubgroupScoped ? 'AND a.subgroup_code = ?' : ''}
+       ORDER BY c.contribution_date DESC LIMIT 20`,
+      isSubgroupScoped
+        ? [req.params.id, req.session.user.subgroupCode]
+        : [req.params.id]
     );
     [loans] = await db.pool.execute(
-      'SELECT id, amount, interest_rate, status, balance, application_date FROM loans WHERE member_id = ? ORDER BY application_date DESC',
-      [req.params.id]
+      `SELECT l.id, l.amount, l.interest_rate, l.status, l.balance, l.application_date,
+         a.subgroup_code, a.account_label
+       FROM loans l LEFT JOIN member_accounts a ON a.id = l.account_id
+       WHERE l.member_id = ?${isSubgroupScoped ? ' AND a.subgroup_code = ?' : ''}
+       ORDER BY l.application_date DESC`,
+      isSubgroupScoped
+        ? [req.params.id, req.session.user.subgroupCode]
+        : [req.params.id]
     );
   }
   res.render('members/show', {
-    title: members[0].full_name, member: members[0], contributions, loans, canViewFinancialData
+    title: members[0].full_name, member: members[0], contributions, loans,
+    accounts, subgroups, canViewFinancialData, canCollectRegistrationFee,
+    canManageAccounts: ['chairperson', 'secretary'].includes(req.session.user.role)
   });
+}));
+
+app.post('/members/:id/accounts', allowRoles('chairperson', 'secretary'), asyncRoute(async (req, res) => {
+  const memberId = positiveId(req.params.id, 'Member');
+  const subgroupCode = subgroupCodes.includes(req.body.subgroup_code) ? req.body.subgroup_code : null;
+  if (!subgroupCode) throw new Error('Choose a valid subgroup.');
+  let accountNumber;
+  await transaction(async (connection) => {
+    const [members] = await connection.execute(
+      'SELECT id, registration_fee_paid, registration_fee_due FROM members WHERE id = ? FOR UPDATE',
+      [memberId]
+    );
+    if (!members.length) throw Object.assign(new Error('That member could not be found.'), { status: 404 });
+    if (!registrationFeeStatus(
+      members[0].registration_fee_paid,
+      members[0].registration_fee_due
+    ).complete) {
+      throw new Error('Complete the member’s registration fee before assigning an account.');
+    }
+    const [existing] = await connection.execute(
+      `SELECT account_number FROM member_accounts
+       WHERE member_id = ? AND subgroup_code = ? ORDER BY account_number DESC LIMIT 1 FOR UPDATE`,
+      [memberId, subgroupCode]
+    );
+    accountNumber = Number(existing[0] ? existing[0].account_number : 0) + 1;
+    await connection.execute(
+      `INSERT INTO member_accounts (member_id, subgroup_code, account_number, account_label)
+       VALUES (?, ?, ?, ?)`,
+      [memberId, subgroupCode, accountNumber, String(accountNumber)]
+    );
+    await connection.execute(
+      'UPDATE members SET subgroup_code = COALESCE(subgroup_code, ?) WHERE id = ?',
+      [subgroupCode, memberId]
+    );
+  });
+  redirectNotice(res, `/members/${memberId}`, `Account ${subgroupCode}-${accountNumber} added.`);
+}));
+
+app.post('/members/:id/registration-fee', allowRoles('chairperson', 'secretary', 'treasurer'), asyncRoute(async (req, res) => {
+  const memberId = positiveId(req.params.id, 'Member');
+  const amount = nonZeroMoney(req.body.amount, 'Registration fee payment');
+  const paymentCents = toCents(amount);
+  let completed = false;
+  await transaction(async (connection) => {
+    const [members] = await connection.execute(
+      `SELECT id, full_name, registration_fee_paid, registration_fee_due
+       FROM members WHERE id = ? FOR UPDATE`,
+      [memberId]
+    );
+    const member = members[0];
+    if (!member) throw Object.assign(new Error('That member could not be found.'), { status: 404 });
+    const status = registrationFeeStatus(member.registration_fee_paid, member.registration_fee_due);
+    if (status.complete) throw new Error('This member has already completed the registration fee.');
+    if (paymentCents > toCents(status.remaining)) {
+      throw new Error('The payment cannot exceed the remaining registration fee balance.');
+    }
+
+    const updatedPaid = fromCents(toCents(member.registration_fee_paid) + paymentCents);
+    await connection.execute(
+      'UPDATE members SET registration_fee_paid = ? WHERE id = ?',
+      [updatedPaid, memberId]
+    );
+    const [ledger] = await connection.execute(
+      `INSERT INTO transactions
+       (transaction_type, amount, transaction_date, description, related_id, created_by)
+       VALUES ('registration_fee', ?, NOW(), ?, ?, ?)`,
+      [amount, `Registration fee — ${member.full_name}`, memberId, req.session.user.id]
+    );
+    await connection.execute(
+      `INSERT INTO contributions (member_id, amount, category, contribution_date, transaction_id)
+       VALUES (?, ?, 'registration_fee', NOW(), ?)`,
+      [memberId, amount, ledger.insertId]
+    );
+    completed = registrationFeeStatus(updatedPaid, member.registration_fee_due).complete;
+  });
+  redirectNotice(
+    res,
+    `/members/${memberId}`,
+    completed
+      ? 'Registration fee fully paid. The membership secretary or Chairperson can now assign a subgroup.'
+      : 'Registration fee payment recorded; the remaining balance is shown on the member profile.'
+  );
 }));
 
 app.get('/members/:id/edit', allowRoles('chairperson', 'secretary'), asyncRoute(async (req, res) => {
   const memberColumns = req.session.user.role === 'secretary'
-    ? 'm.id, m.full_name, m.phone, m.email, m.address, m.join_date, m.status, m.subgroup_code'
+    ? 'm.id, m.full_name, m.phone, m.email, m.address, m.join_date, m.status, m.subgroup_code, m.registration_fee_paid, m.registration_fee_due'
     : '*';
   const [members] = await db.pool.execute(
     `SELECT ${memberColumns} FROM members m WHERE m.id = ?`,
     [req.params.id]
   );
   if (!members.length) return res.status(404).render('error', { title: 'Member not found', message: 'That member could not be found.' });
+  members[0].registration_fee_complete = registrationFeeStatus(
+    members[0].registration_fee_paid || 0,
+    members[0].registration_fee_due || 0
+  ).complete;
   const [subgroups] = await db.pool.execute('SELECT code, name FROM subgroups ORDER BY code');
   res.render('members/form', {
     title: 'Update member', member: members[0], error: '', defaultFee: '0.00', subgroups
@@ -1202,22 +1436,57 @@ app.get('/members/:id/edit', allowRoles('chairperson', 'secretary'), asyncRoute(
 }));
 
 app.post('/members/:id', allowRoles('chairperson', 'secretary'), asyncRoute(async (req, res) => {
+  const memberId = positiveId(req.params.id, 'Member');
   const fullName = requiredText(req.body.full_name, 'Full name', 160);
   const phone = typeof req.body.phone === 'string' ? req.body.phone.trim().slice(0, 40) : '';
   const email = typeof req.body.email === 'string' ? req.body.email.trim().slice(0, 190) : '';
   const address = typeof req.body.address === 'string' ? req.body.address.trim().slice(0, 500) : '';
-  const subgroupCode = subgroupCodes.includes(req.body.subgroup_code) ? req.body.subgroup_code : null;
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Enter a valid email address.');
-  if (!subgroupCode) throw new Error('Assign the member to subgroup A, B, C or D.');
   const status = ['active', 'inactive'].includes(req.body.status) ? req.body.status : null;
   if (!status) throw new Error('Select a valid member status.');
   const joinDate = dateValue(req.body.join_date, 'Join date');
-  const [result] = await db.pool.execute(
-    'UPDATE members SET full_name = ?, phone = ?, email = ?, address = ?, subgroup_code = ?, join_date = ?, status = ? WHERE id = ?',
-    [fullName, phone || null, email || null, address || null, subgroupCode, joinDate, status, req.params.id]
-  );
-  if (!result.affectedRows) return res.status(404).render('error', { title: 'Member not found', message: 'That member could not be found.' });
-  redirectNotice(res, `/members/${req.params.id}`, 'Member details updated.');
+  await transaction(async (connection) => {
+    const [members] = await connection.execute(
+      'SELECT registration_fee_paid, registration_fee_due FROM members WHERE id = ? FOR UPDATE',
+      [memberId]
+    );
+    if (!members.length) throw Object.assign(new Error('That member could not be found.'), { status: 404 });
+    const feeComplete = registrationFeeStatus(
+      members[0].registration_fee_paid,
+      members[0].registration_fee_due
+    ).complete;
+    const subgroupCode = subgroupCodes.includes(req.body.subgroup_code) ? req.body.subgroup_code : null;
+    if (feeComplete && !subgroupCode) throw new Error('Assign the member to subgroup A, B, C or D.');
+    if (!feeComplete && req.body.subgroup_code) {
+      throw new Error('A member must complete the registration fee before being assigned to a subgroup.');
+    }
+    await connection.execute(
+      `UPDATE members SET full_name = ?, phone = ?, email = ?, address = ?,
+       subgroup_code = ?, join_date = ?, status = ? WHERE id = ?`,
+      [fullName, phone || null, email || null, address || null, feeComplete ? subgroupCode : null, joinDate, status, memberId]
+    );
+    if (feeComplete && subgroupCode) {
+      const [accounts] = await connection.execute(
+        'SELECT id FROM member_accounts WHERE member_id = ? AND subgroup_code = ? FOR UPDATE',
+        [memberId, subgroupCode]
+      );
+      if (!accounts.length) {
+        const [lastAccount] = await connection.execute(
+          `SELECT account_number FROM member_accounts
+           WHERE member_id = ? AND subgroup_code = ?
+           ORDER BY account_number DESC LIMIT 1 FOR UPDATE`,
+          [memberId, subgroupCode]
+        );
+        const accountNumber = Number(lastAccount[0] ? lastAccount[0].account_number : 0) + 1;
+        await connection.execute(
+          `INSERT INTO member_accounts (member_id, subgroup_code, account_number, account_label)
+           VALUES (?, ?, ?, ?)`,
+          [memberId, subgroupCode, accountNumber, String(accountNumber)]
+        );
+      }
+    }
+  });
+  redirectNotice(res, `/members/${memberId}`, 'Member details updated.');
 }));
 
 app.post('/members/:id/delete', allowRoles('chairperson'), asyncRoute(async (req, res) => {
@@ -1252,55 +1521,74 @@ app.get('/subgroup/cashbook/report.pdf', allowRoles('subgroup_chairperson'), asy
   if (!subgroupCodes.includes(subgroupCode)) throw new Error('This account is not assigned to a subgroup.');
   const period = getReportPeriod(req.query.period, req.query.date);
   const [members] = await db.pool.execute(
-    `SELECT m.full_name, COALESCE(records.fine, 0) AS fine, COALESCE(records.social, 0) AS social,
+    `SELECT m.full_name, ma.account_label, COALESCE(records.fine, 0) AS fine, COALESCE(records.social, 0) AS social,
        COALESCE(records.savings, 0) AS savings, COALESCE(records.loan_return, 0) AS loan_return,
        COALESCE(disbursements.loan_taken, 0) AS loan_taken
-     FROM members m
+     FROM member_accounts ma JOIN members m ON m.id = ma.member_id
      LEFT JOIN (
-       SELECT r.member_id, SUM(r.fine) AS fine, SUM(r.social) AS social,
+       SELECT r.account_id, SUM(r.fine) AS fine, SUM(r.social) AS social,
          SUM(r.savings) AS savings, SUM(r.loan_return) AS loan_return
        FROM subgroup_member_meeting_records r JOIN meetings mt ON mt.id = r.meeting_id
        WHERE r.subgroup_code = ? AND DATE(mt.meeting_date) BETWEEN ? AND ?
-       GROUP BY r.member_id
-     ) records ON records.member_id = m.id
+       GROUP BY r.account_id
+     ) records ON records.account_id = ma.id
      LEFT JOIN (
-       SELECT l.member_id, SUM(t.amount) AS loan_taken
+       SELECT l.account_id, SUM(t.amount) AS loan_taken
        FROM transactions t JOIN loans l ON l.id = t.related_id
-       JOIN members loan_member ON loan_member.id = l.member_id
+       JOIN member_accounts loan_account ON loan_account.id = l.account_id
        JOIN meetings mt ON mt.id = t.meeting_id
-       WHERE loan_member.subgroup_code = ? AND t.transaction_type = 'loan_disbursement'
+       WHERE loan_account.subgroup_code = ? AND t.transaction_type = 'loan_disbursement'
          AND t.is_voided = FALSE AND DATE(mt.meeting_date) BETWEEN ? AND ?
-       GROUP BY l.member_id
-     ) disbursements ON disbursements.member_id = m.id
-     WHERE records.member_id IS NOT NULL OR disbursements.member_id IS NOT NULL
-     ORDER BY m.full_name`,
-    [subgroupCode, period.start, period.end, subgroupCode, period.start, period.end]
+       GROUP BY l.account_id
+     ) disbursements ON disbursements.account_id = ma.id
+     WHERE ma.subgroup_code = ?
+       AND (records.account_id IS NOT NULL OR disbursements.account_id IS NOT NULL)
+     ORDER BY m.full_name, ma.account_number`,
+    [subgroupCode, period.start, period.end, subgroupCode, period.start, period.end, subgroupCode]
   );
-  const totals = members.reduce((result, member) => ({
-    fine: result.fine + toCents(member.fine),
-    social: result.social + toCents(member.social),
-    savings: result.savings + toCents(member.savings),
-    loan_return: result.loan_return + toCents(member.loan_return),
-    loan_taken: result.loan_taken + toCents(member.loan_taken)
-  }), { fine: 0, social: 0, savings: 0, loan_return: 0, loan_taken: 0 });
+  const [[expenseTotal]] = await db.pool.execute(
+    `SELECT COALESCE(SUM(e.amount), 0) AS expenses
+     FROM subgroup_expenses e JOIN meetings mt ON mt.id = e.meeting_id
+     WHERE e.subgroup_code = ? AND e.status = 'approved'
+       AND DATE(mt.meeting_date) BETWEEN ? AND ?`,
+    [subgroupCode, period.start, period.end]
+  );
+  const [[submittedTotals]] = await db.pool.execute(
+    `SELECT COALESCE(SUM(ss.fines), 0) AS fine, COALESCE(SUM(ss.socials), 0) AS social,
+       COALESCE(SUM(ss.savings), 0) AS savings, COALESCE(SUM(ss.loan_return), 0) AS loan_return,
+       COALESCE(SUM(ss.loan_taken), 0) AS loan_taken, COALESCE(SUM(ss.expenses), 0) AS expenses,
+       MAX(ss.pending_changes) AS pending_changes
+     FROM subgroup_cashbook_submissions ss JOIN meetings mt ON mt.id = ss.meeting_id
+     WHERE ss.subgroup_code = ? AND ss.submitted_at IS NOT NULL
+       AND DATE(mt.meeting_date) BETWEEN ? AND ?`,
+    [subgroupCode, period.start, period.end]
+  );
+  const totals = Object.fromEntries(
+    Object.entries(submittedTotals).map(([key, value]) => [key, toCents(value)])
+  );
+  const currentExpenseTotal = toCents(expenseTotal.expenses);
+  const hasPendingExpense = currentExpenseTotal !== totals.expenses;
+  const hasPendingChanges = Boolean(submittedTotals.pending_changes) || hasPendingExpense;
   sendPdfTable(
     res,
     `subgroup-${subgroupCode}-${period.filename}.pdf`,
     `Subgroup ${subgroupCode} transactions`,
-    `${period.label} · ${period.start} to ${period.end} · Member-level records`,
+    `${period.label} · ${period.start} to ${period.end} · Submitted totals${hasPendingChanges ? ' · member or expense changes await submission; detail rows show current records' : ''}`,
     [
-      { label: 'Member', width: 220 }, { label: 'Fine', width: 75 },
-      { label: 'Social', width: 75 }, { label: 'Savings', width: 80 },
-      { label: 'Loan return', width: 90 }, { label: 'Loan taken', width: 90 }
+      { label: 'Member / account', width: 170 }, { label: 'Fine', width: 65 },
+      { label: 'Social', width: 65 }, { label: 'Savings', width: 75 },
+      { label: 'Loan return', width: 85 }, { label: 'Loan taken', width: 80 },
+      { label: 'Expenses', width: 75 }
     ],
     members.map((member) => [
-      member.full_name, Number(member.fine).toFixed(2), Number(member.social).toFixed(2),
+      `${member.full_name} · ${member.account_label}`, Number(member.fine).toFixed(2), Number(member.social).toFixed(2),
       Number(member.savings).toFixed(2), Number(member.loan_return).toFixed(2),
-      Number(member.loan_taken).toFixed(2)
+      Number(member.loan_taken).toFixed(2), ''
     ]),
     [[
-      'SUBGROUP TOTAL', fromCents(totals.fine), fromCents(totals.social),
-      fromCents(totals.savings), fromCents(totals.loan_return), fromCents(totals.loan_taken)
+      'SUBGROUP TOTAL',       fromCents(totals.fine), fromCents(totals.social),
+      fromCents(totals.savings), fromCents(totals.loan_return), fromCents(totals.loan_taken),
+      fromCents(totals.expenses)
     ]]
   );
 }));
@@ -1315,36 +1603,38 @@ app.get('/subgroup/cashbook/:id/report.pdf', allowRoles('subgroup_chairperson'),
   );
   if (!meetings.length) return res.status(404).render('error', { title: 'Meeting not found', message: 'That meeting could not be found.' });
   const [members] = await db.pool.execute(
-    `SELECT m.full_name, COALESCE(r.fine, 0) AS fine, COALESCE(r.social, 0) AS social,
+    `SELECT m.full_name, ma.account_label, COALESCE(r.fine, 0) AS fine, COALESCE(r.social, 0) AS social,
        COALESCE(r.savings, 0) AS savings, COALESCE(r.loan_return, 0) AS loan_return,
        COALESCE((SELECT SUM(t.amount) FROM transactions t JOIN loans l ON l.id = t.related_id
-         WHERE l.member_id = m.id AND t.meeting_id = ? AND t.transaction_type = 'loan_disbursement'
+         WHERE l.account_id = ma.id AND t.meeting_id = ? AND t.transaction_type = 'loan_disbursement'
            AND t.is_voided = FALSE), 0) AS loan_taken
-     FROM members m
+     FROM member_accounts ma JOIN members m ON m.id = ma.member_id
      LEFT JOIN subgroup_member_meeting_records r
-       ON r.member_id = m.id AND r.meeting_id = ? AND r.subgroup_code = ?
-     WHERE m.subgroup_code = ?
+       ON r.account_id = ma.id AND r.meeting_id = ? AND r.subgroup_code = ?
+     WHERE ma.subgroup_code = ?
        AND (m.status = 'active' OR r.id IS NOT NULL
          OR EXISTS (SELECT 1 FROM transactions t JOIN loans l ON l.id = t.related_id
-           WHERE l.member_id = m.id AND t.meeting_id = ? AND t.transaction_type = 'loan_disbursement'
+           WHERE l.account_id = ma.id AND t.meeting_id = ? AND t.transaction_type = 'loan_disbursement'
              AND t.is_voided = FALSE))
-     ORDER BY m.full_name`,
+     ORDER BY m.full_name, ma.account_number`,
     [meetingId, meetingId, subgroupCode, subgroupCode, meetingId]
   );
   const [submissions] = await db.pool.execute(
-    `SELECT submitted_at, pending_changes FROM subgroup_cashbook_submissions
+    `SELECT fines, socials, savings, loan_return, loan_taken, expenses,
+       submitted_at, pending_changes FROM subgroup_cashbook_submissions
      WHERE meeting_id = ? AND subgroup_code = ?`,
     [meetingId, subgroupCode]
   );
-  const sums = members.reduce((totals, member) => ({
-    fine: totals.fine + toCents(member.fine),
-    social: totals.social + toCents(member.social),
-    savings: totals.savings + toCents(member.savings),
-    loan_return: totals.loan_return + toCents(member.loan_return),
-    loan_taken: totals.loan_taken + toCents(member.loan_taken)
-  }), { fine: 0, social: 0, savings: 0, loan_return: 0, loan_taken: 0 });
-  const meeting = meetings[0];
   const submission = submissions[0];
+  const sums = {
+    fine: toCents(submission ? submission.fines : 0),
+    social: toCents(submission ? submission.socials : 0),
+    savings: toCents(submission ? submission.savings : 0),
+    loan_return: toCents(submission ? submission.loan_return : 0),
+    loan_taken: toCents(submission ? submission.loan_taken : 0),
+    expenses: toCents(submission ? submission.expenses : 0)
+  };
+  const meeting = meetings[0];
   const state = submission && submission.submitted_at
     ? submission.pending_changes ? 'Submitted report has newer unsent changes.' : 'Submitted totals are up to date.'
     : 'Draft report; totals have not been submitted.';
@@ -1354,18 +1644,19 @@ app.get('/subgroup/cashbook/:id/report.pdf', allowRoles('subgroup_chairperson'),
     `Subgroup ${subgroupCode} weekly transactions`,
     `${meeting.title} · ${new Date(meeting.meeting_date).toLocaleDateString('en', { dateStyle: 'long' })} · ${state}`,
     [
-      { label: 'Member', width: 220 }, { label: 'Fine', width: 75 },
-      { label: 'Social', width: 75 }, { label: 'Savings', width: 80 },
-      { label: 'Loan return', width: 90 }, { label: 'Loan taken', width: 90 }
+      { label: 'Member / account', width: 170 }, { label: 'Fine', width: 65 },
+      { label: 'Social', width: 65 }, { label: 'Savings', width: 75 },
+      { label: 'Loan return', width: 85 }, { label: 'Loan taken', width: 80 },
+      { label: 'Expenses', width: 75 }
     ],
     members.map((member) => [
-      member.full_name, Number(member.fine).toFixed(2), Number(member.social).toFixed(2),
+      `${member.full_name} · ${member.account_label}`, Number(member.fine).toFixed(2), Number(member.social).toFixed(2),
       Number(member.savings).toFixed(2), Number(member.loan_return).toFixed(2),
-      Number(member.loan_taken).toFixed(2)
+      Number(member.loan_taken).toFixed(2), ''
     ]),
     [[
       'SUBGROUP TOTAL', fromCents(sums.fine), fromCents(sums.social), fromCents(sums.savings),
-      fromCents(sums.loan_return), fromCents(sums.loan_taken)
+      fromCents(sums.loan_return), fromCents(sums.loan_taken), fromCents(sums.expenses)
     ]]
   );
 }));
@@ -1377,10 +1668,10 @@ app.get('/subgroup/meetings', allowRoles('subgroup_secretary'), asyncRoute(async
   const [meetings] = await db.pool.execute(
     `SELECT mt.id, mt.title, mt.meeting_date, smn.updated_at,
       (SELECT COUNT(*) FROM attendance a
-      JOIN members m ON m.id = a.member_id
+      JOIN member_accounts ma ON ma.id = a.account_id
       WHERE a.meeting_id = mt.id
        AND a.status = 'present'
-       AND m.subgroup_code = ?) AS attendees
+       AND ma.subgroup_code = ?) AS attendees
     FROM meetings mt
     LEFT JOIN subgroup_meeting_notes smn
       ON smn.meeting_id = mt.id
@@ -1402,17 +1693,18 @@ app.get('/subgroup/meetings/:id', allowRoles('subgroup_secretary'), asyncRoute(a
     [meetingId, subgroupCode]
   );
   const [members] = await db.pool.execute(
-   `SELECT m.id, m.full_name, a.status
-    FROM members m
+   `SELECT m.id AS member_id, m.full_name, ma.id AS account_id,
+      ma.account_number, ma.account_label, a.status
+    FROM member_accounts ma JOIN members m ON m.id = ma.member_id
     LEFT JOIN attendance a
-      ON a.member_id = m.id
+      ON a.account_id = ma.id
       AND a.meeting_id = ?
-    WHERE m.subgroup_code = ?
+    WHERE ma.subgroup_code = ?
       AND (
         m.status = 'active'
         OR a.id IS NOT NULL
       )
-    ORDER BY m.full_name`,
+    ORDER BY m.full_name, ma.account_number`,
    [meetingId, subgroupCode]
   );
 
@@ -1448,23 +1740,24 @@ app.post('/subgroup/meetings/:id/attendance', allowRoles('subgroup_secretary'), 
     // Retrieve this subgroup's active members and previously
     // recorded inactive members.
     const [members] = await connection.execute(
-      `SELECT m.id, m.full_name, m.subgroup_code, a.status AS saved_status
-       FROM members m
+      `SELECT m.id, m.full_name, ma.id AS account_id, ma.subgroup_code,
+         a.status AS saved_status
+       FROM member_accounts ma JOIN members m ON m.id = ma.member_id
        LEFT JOIN attendance a
-         ON a.member_id = m.id
+         ON a.account_id = ma.id
          AND a.meeting_id = ?
-       WHERE m.subgroup_code = ?
+       WHERE ma.subgroup_code = ?
          AND (
            m.status = 'active'
            OR a.id IS NOT NULL
          )
-       ORDER BY m.id
+       ORDER BY m.id, ma.account_number
        FOR UPDATE`,
       [meetingId, subgroupCode]
     );
 
     for (const member of members) {
-      const memberId = String(member.id);
+      const memberId = String(member.account_id);
 
       const submittedValue = submittedAttendanceStatus(req.body, memberId);
 
@@ -1491,11 +1784,11 @@ app.post('/subgroup/meetings/:id/attendance', allowRoles('subgroup_secretary'), 
 
       await connection.execute(
         `INSERT INTO attendance
-          (meeting_id, member_id, status)
-         VALUES (?, ?, ?)
+          (meeting_id, member_id, account_id, status)
+         VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
           status = VALUES(status)`,
-        [meetingId, member.id, submittedStatus]
+        [meetingId, member.id, member.account_id, submittedStatus]
       );
       await applyAttendanceFinancialRules(
         connection, meetingId, member, submittedStatus, req.session.user.id
@@ -1562,37 +1855,48 @@ app.get('/subgroup/cashbook/:id', allowRoles('subgroup_chairperson'), asyncRoute
   );
   if (!meetings.length) return res.status(404).render('error', { title: 'Meeting not found', message: 'That meeting could not be found.' });
   const [submissions] = await db.pool.execute(
-    `SELECT fines, socials, savings, loan_return, loan_taken, submitted_at, pending_changes, updated_at
+    `SELECT fines, socials, savings, loan_return, loan_taken, expenses, submitted_at, pending_changes, updated_at
      FROM subgroup_cashbook_submissions WHERE meeting_id = ? AND subgroup_code = ?`,
     [meetingId, subgroupCode]
   );
   const [members] = await db.pool.execute(
-    `SELECT m.id, m.full_name, COALESCE(a.status, 'unmarked') AS attendance_status,
+    `SELECT m.id AS member_id, m.full_name, ma.id AS account_id, ma.account_number,
+       ma.account_label, ma.subgroup_code, m.registration_fee_paid, m.registration_fee_due,
+       COALESCE(attendance_row.status, 'unmarked') AS attendance_status,
        COALESCE(r.fine, 0) AS fine, COALESCE(r.social, 0) AS social,
        COALESCE(r.savings, 0) AS savings, COALESCE(r.loan_return, 0) AS loan_return,
        COALESCE((SELECT SUM(t.amount) FROM transactions t
          JOIN loans l ON l.id = t.related_id
-         WHERE l.member_id = m.id AND t.meeting_id = ?
+         WHERE l.account_id = ma.id AND t.meeting_id = ?
            AND t.transaction_type = 'loan_disbursement' AND t.is_voided = FALSE), 0) AS loan_taken
-     FROM members m
+     FROM member_accounts ma
+     JOIN members m ON m.id = ma.member_id
+     LEFT JOIN attendance attendance_row
+       ON attendance_row.account_id = ma.id AND attendance_row.meeting_id = ?
      LEFT JOIN subgroup_member_meeting_records r
-       ON r.member_id = m.id AND r.meeting_id = ? AND r.subgroup_code = ?
-     LEFT JOIN attendance a
-       ON a.member_id = m.id AND a.meeting_id = ?
-     WHERE m.subgroup_code = ?
+       ON r.account_id = ma.id AND r.meeting_id = ? AND r.subgroup_code = ?
+     WHERE ma.subgroup_code = ?
        AND (m.status = 'active' OR r.id IS NOT NULL
          OR EXISTS (SELECT 1 FROM transactions t JOIN loans l ON l.id = t.related_id
-           WHERE l.member_id = m.id AND t.meeting_id = ? AND t.transaction_type = 'loan_disbursement'
-             AND t.is_voided = FALSE))
-     ORDER BY m.full_name`,
-    [meetingId, meetingId, subgroupCode, meetingId, subgroupCode, meetingId]
+           WHERE l.account_id = ma.id AND t.meeting_id = ?
+             AND t.transaction_type = 'loan_disbursement' AND t.is_voided = FALSE))
+     ORDER BY m.full_name, ma.account_number`,
+    [meetingId, meetingId, meetingId, subgroupCode, subgroupCode, meetingId]
   );
+  members.forEach((member) => {
+    member.registration_fee_complete = registrationFeeStatus(
+      member.registration_fee_paid,
+      member.registration_fee_due
+    ).complete;
+    member.financial_eligible = member.registration_fee_complete && subgroupCodes.includes(member.subgroup_code);
+  });
   const [unpaidAttendanceFines] = await db.pool.execute(
-    `SELECT f.id, f.amount, m.full_name,
+    `SELECT f.id, f.amount, m.full_name, ma.account_label,
        mt.title AS absence_meeting_title,
        DATE_FORMAT(mt.meeting_date, '%e %b %Y') AS absence_meeting_date
      FROM attendance_fines f
      JOIN members m ON m.id = f.member_id
+     JOIN member_accounts ma ON ma.id = f.account_id
      JOIN meetings mt ON mt.id = f.absence_meeting_id
      WHERE f.subgroup_code = ? AND f.status = 'unpaid'
      ORDER BY mt.meeting_date, m.full_name`,
@@ -1613,7 +1917,7 @@ app.get('/subgroup/cashbook/:id', allowRoles('subgroup_chairperson'), asyncRoute
 
 async function saveSubgroupMemberMeetingRecord(req, clearRecord = false) {
   const meetingId = positiveId(req.params.id, 'Meeting');
-  const memberId = positiveId(req.params.memberId, 'Member');
+  const accountId = positiveId(req.params.accountId, 'Account');
   const subgroupCode = req.session.user.subgroupCode;
   if (!subgroupCodes.includes(subgroupCode)) throw new Error('This account is not assigned to a subgroup.');
   const submittedValues = {
@@ -1630,16 +1934,21 @@ async function saveSubgroupMemberMeetingRecord(req, clearRecord = false) {
     );
     if (!meetings.length) throw Object.assign(new Error('That meeting could not be found.'), { status: 404 });
     const [memberRows] = await connection.execute(
-      `SELECT id, full_name, phone, status FROM members
-       WHERE id = ? AND subgroup_code = ? FOR UPDATE`,
-      [memberId, subgroupCode]
+      `SELECT m.id, m.full_name, m.phone, m.status, m.registration_fee_paid,
+         m.registration_fee_due, ma.id AS account_id, ma.subgroup_code
+       FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+       WHERE ma.id = ? AND ma.subgroup_code = ? FOR UPDATE`,
+      [accountId, subgroupCode]
     );
     const member = memberRows[0];
     if (!member) throw Object.assign(new Error('This member is not in your subgroup or is inactive.'), { status: 404 });
+    if (!registrationFeeStatus(member.registration_fee_paid, member.registration_fee_due).complete) {
+      throw new Error('Complete the member’s registration fee before changing their financial records.');
+    }
     const [attendanceRows] = await connection.execute(
       `SELECT status FROM attendance
-       WHERE meeting_id = ? AND member_id = ? FOR UPDATE`,
-      [meetingId, memberId]
+       WHERE meeting_id = ? AND account_id = ? FOR UPDATE`,
+      [meetingId, accountId]
     );
     if (!attendanceRows.length) {
       throw new Error('Record this member’s attendance before entering financial records.');
@@ -1651,8 +1960,8 @@ async function saveSubgroupMemberMeetingRecord(req, clearRecord = false) {
     const [previous] = await connection.execute(
       `SELECT fine, social, savings, loan_return
        FROM subgroup_member_meeting_records
-       WHERE meeting_id = ? AND member_id = ? AND subgroup_code = ? FOR UPDATE`,
-      [meetingId, memberId, subgroupCode]
+       WHERE meeting_id = ? AND account_id = ? AND subgroup_code = ? FOR UPDATE`,
+      [meetingId, accountId, subgroupCode]
     );
     if (member.status !== 'active' && !previous.length && !clearRecord) {
       throw new Error('Inactive members can only have existing meeting records corrected.');
@@ -1660,48 +1969,48 @@ async function saveSubgroupMemberMeetingRecord(req, clearRecord = false) {
     if (previous.length) {
       await connection.execute(
         `INSERT INTO subgroup_member_meeting_revisions
-         (meeting_id, member_id, subgroup_code, fine, social, savings, loan_return, changed_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (meeting_id, member_id, account_id, subgroup_code, fine, social, savings, loan_return, changed_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          meetingId, memberId, subgroupCode, previous[0].fine, previous[0].social,
+          meetingId, member.id, accountId, subgroupCode, previous[0].fine, previous[0].social,
           previous[0].savings, previous[0].loan_return, req.session.user.id
         ]
       );
     }
     await connection.execute(
       `INSERT INTO subgroup_member_meeting_records
-       (meeting_id, member_id, subgroup_code, fine, social, savings, loan_return, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       (meeting_id, member_id, account_id, subgroup_code, fine, social, savings, loan_return, updated_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE fine = VALUES(fine), social = VALUES(social),
          savings = VALUES(savings), loan_return = VALUES(loan_return),
          updated_by = VALUES(updated_by)`,
       [
-        meetingId, memberId, subgroupCode, values.fine, values.social,
+        meetingId, member.id, accountId, subgroupCode, values.fine, values.social,
         values.savings, values.loan_return, req.session.user.id
       ]
     );
     for (const category of ['fine', 'social', 'savings']) {
       await syncMemberContribution(
-        connection, meetingId, memberId, category, values[category],
-        member.full_name, req.session.user.id
+        connection, meetingId, member.id, category, values[category],
+        member.full_name, req.session.user.id, accountId
       );
     }
     await syncMemberLoanReturn(
-      connection, meetingId, memberId, values.loan_return, req.session.user.id
+      connection, meetingId, accountId, member.id, values.loan_return, req.session.user.id
     );
     const [[loanTaken]] = await connection.execute(
       `SELECT COALESCE(SUM(t.amount), 0) AS amount
        FROM transactions t
        JOIN loans l ON l.id = t.related_id
-       WHERE l.member_id = ? AND t.meeting_id = ?
+       WHERE l.account_id = ? AND t.meeting_id = ?
          AND t.transaction_type = 'loan_disbursement' AND t.is_voided = FALSE`,
-      [memberId, meetingId]
+      [accountId, meetingId]
     );
     if (clearRecord) {
       await connection.execute(
         `DELETE FROM subgroup_member_meeting_records
-         WHERE meeting_id = ? AND member_id = ? AND subgroup_code = ?`,
-        [meetingId, memberId, subgroupCode]
+         WHERE meeting_id = ? AND account_id = ? AND subgroup_code = ?`,
+        [meetingId, accountId, subgroupCode]
       );
     }
     await connection.execute(
@@ -1725,7 +2034,7 @@ async function saveSubgroupMemberMeetingRecord(req, clearRecord = false) {
   });
 }
 
-app.post('/subgroup/cashbook/:id/member/:memberId', allowRoles('subgroup_chairperson'), asyncRoute(async (req, res) => {
+app.post('/subgroup/cashbook/:id/member/:accountId', allowRoles('subgroup_chairperson'), asyncRoute(async (req, res) => {
   const meetingId = positiveId(req.params.id, 'Meeting');
   const record = await saveSubgroupMemberMeetingRecord(req);
   try {
@@ -1743,7 +2052,7 @@ app.post('/subgroup/cashbook/:id/member/:memberId', allowRoles('subgroup_chairpe
   redirectNotice(res, `/subgroup/cashbook/${meetingId}`, 'Member financial records saved and SMS notification submitted to Galatext.');
 }));
 
-app.post('/subgroup/cashbook/:id/member/:memberId/delete', allowRoles('subgroup_chairperson'), asyncRoute(async (req, res) => {
+app.post('/subgroup/cashbook/:id/member/:accountId/delete', allowRoles('subgroup_chairperson'), asyncRoute(async (req, res) => {
   const meetingId = positiveId(req.params.id, 'Meeting');
   const record = await saveSubgroupMemberMeetingRecord(req, true);
   try {
@@ -1776,21 +2085,27 @@ app.post('/subgroup/cashbook/:id/attendance-fines/:fineId/pay', allowRoles('subg
     if (!meetings.length) throw Object.assign(new Error('That meeting could not be found.'), { status: 404 });
 
     const [fines] = await connection.execute(
-      `SELECT f.id, f.member_id, f.amount, m.full_name, m.phone
+      `SELECT f.id, f.member_id, f.amount, m.full_name, m.phone,
+         m.registration_fee_paid, m.registration_fee_due, f.account_id,
+         ma.account_label
        FROM attendance_fines f
        JOIN members m ON m.id = f.member_id
+       JOIN member_accounts ma ON ma.id = f.account_id
        WHERE f.id = ? AND f.subgroup_code = ? AND f.status = 'unpaid'
        FOR UPDATE`,
       [fineId, subgroupCode]
     );
     const fine = fines[0];
     if (!fine) throw Object.assign(new Error('That attendance fine is not unpaid or is outside your subgroup.'), { status: 404 });
+    if (!registrationFeeStatus(fine.registration_fee_paid, fine.registration_fee_due).complete) {
+      throw new Error('Complete the member’s registration fee before recording other financial activity.');
+    }
 
     const [records] = await connection.execute(
       `SELECT fine, social, savings, loan_return
        FROM subgroup_member_meeting_records
-       WHERE meeting_id = ? AND member_id = ? AND subgroup_code = ? FOR UPDATE`,
-      [meetingId, fine.member_id, subgroupCode]
+       WHERE meeting_id = ? AND account_id = ? AND subgroup_code = ? FOR UPDATE`,
+      [meetingId, fine.account_id, subgroupCode]
     );
     const previous = records[0] || {
       fine: '0.00',
@@ -1803,27 +2118,27 @@ app.post('/subgroup/cashbook/:id/attendance-fines/:fineId/pay', allowRoles('subg
     if (records.length) {
       await connection.execute(
         `INSERT INTO subgroup_member_meeting_revisions
-         (meeting_id, member_id, subgroup_code, fine, social, savings, loan_return, changed_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (meeting_id, member_id, account_id, subgroup_code, fine, social, savings, loan_return, changed_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          meetingId, fine.member_id, subgroupCode, previous.fine, previous.social,
+          meetingId, fine.member_id, fine.account_id, subgroupCode, previous.fine, previous.social,
           previous.savings, previous.loan_return, req.session.user.id
         ]
       );
     }
     await connection.execute(
       `INSERT INTO subgroup_member_meeting_records
-       (meeting_id, member_id, subgroup_code, fine, social, savings, loan_return, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       (meeting_id, member_id, account_id, subgroup_code, fine, social, savings, loan_return, updated_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE fine = VALUES(fine), updated_by = VALUES(updated_by)`,
       [
-        meetingId, fine.member_id, subgroupCode, updatedFine, previous.social,
+        meetingId, fine.member_id, fine.account_id, subgroupCode, updatedFine, previous.social,
         previous.savings, previous.loan_return, req.session.user.id
       ]
     );
     await syncMemberContribution(
       connection, meetingId, fine.member_id, 'fine',
-      updatedFine, fine.full_name, req.session.user.id
+      updatedFine, fine.full_name, req.session.user.id, fine.account_id
     );
     const [payment] = await connection.execute(
       `UPDATE attendance_fines
@@ -1844,9 +2159,9 @@ app.post('/subgroup/cashbook/:id/attendance-fines/:fineId/pay', allowRoles('subg
     const [[loanTaken]] = await connection.execute(
       `SELECT COALESCE(SUM(t.amount), 0) AS amount
        FROM transactions t JOIN loans l ON l.id = t.related_id
-       WHERE l.member_id = ? AND t.meeting_id = ?
+       WHERE l.account_id = ? AND t.meeting_id = ?
          AND t.transaction_type = 'loan_disbursement' AND t.is_voided = FALSE`,
-      [fine.member_id, meetingId]
+      [fine.account_id, meetingId]
     );
     return {
       memberName: fine.full_name,
@@ -1893,7 +2208,7 @@ app.post('/subgroup/cashbook/:id/submit', allowRoles('subgroup_chairperson'), as
     if (!meetings.length) throw Object.assign(new Error('That meeting could not be found.'), { status: 404 });
     const totals = await subgroupMeetingTotals(connection, meetingId, subgroupCode);
     const [previous] = await connection.execute(
-      `SELECT fines, socials, savings, loan_return, loan_taken, submitted_by
+      `SELECT fines, socials, savings, loan_return, loan_taken, expenses, submitted_by
        FROM subgroup_cashbook_submissions
        WHERE meeting_id = ? AND subgroup_code = ? FOR UPDATE`,
       [meetingId, subgroupCode]
@@ -1901,26 +2216,28 @@ app.post('/subgroup/cashbook/:id/submit', allowRoles('subgroup_chairperson'), as
     if (previous.length) {
       await connection.execute(
         `INSERT INTO subgroup_cashbook_revisions
-         (meeting_id, subgroup_code, fines, socials, savings, loan_return, loan_taken, submitted_by, revised_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (meeting_id, subgroup_code, fines, socials, savings, loan_return, loan_taken, expenses, submitted_by, revised_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           meetingId, subgroupCode, previous[0].fines, previous[0].socials,
           previous[0].savings, previous[0].loan_return, previous[0].loan_taken,
+          previous[0].expenses,
           previous[0].submitted_by, req.session.user.id
         ]
       );
     }
     await connection.execute(
       `INSERT INTO subgroup_cashbook_submissions
-       (meeting_id, subgroup_code, fines, socials, savings, loan_return, loan_taken, submitted_by, submitted_at, pending_changes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), FALSE)
+       (meeting_id, subgroup_code, fines, socials, savings, loan_return, loan_taken, expenses, submitted_by, submitted_at, pending_changes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), FALSE)
        ON DUPLICATE KEY UPDATE fines = VALUES(fines), socials = VALUES(socials),
          savings = VALUES(savings), loan_return = VALUES(loan_return),
-         loan_taken = VALUES(loan_taken), submitted_by = VALUES(submitted_by),
+         loan_taken = VALUES(loan_taken), expenses = VALUES(expenses),
+         submitted_by = VALUES(submitted_by),
          submitted_at = NOW(), pending_changes = FALSE`,
       [
         meetingId, subgroupCode, totals.fine, totals.social, totals.savings,
-        totals.loan_return, totals.loan_taken, req.session.user.id
+        totals.loan_return, totals.loan_taken, totals.expenses, req.session.user.id
       ]
     );
     await recalculateCashbookCarryForwards(connection);
@@ -1933,18 +2250,22 @@ app.get('/subgroup/loans', allowRoles('subgroup_chairperson'), asyncRoute(async 
   if (!subgroupCodes.includes(subgroupCode)) throw new Error('This account is not assigned to a subgroup.');
   await ensureWeeklyMeetings();
   const [loans] = await db.pool.execute(
-    `SELECT l.*, m.full_name,
+    `SELECT l.*, m.full_name, ma.account_label, ma.subgroup_code,
        COALESCE((SELECT SUM(lr.amount) FROM loan_repayments lr
          JOIN transactions t ON t.id = lr.transaction_id
          WHERE lr.loan_id = l.id AND t.is_voided = FALSE), 0) AS repaid
      FROM loans l JOIN members m ON m.id = l.member_id
-     WHERE m.subgroup_code = ?
+     JOIN member_accounts ma ON ma.id = l.account_id
+     WHERE ma.subgroup_code = ?
      ORDER BY FIELD(l.status, 'pending', 'approved', 'active', 'rejected', 'repaid'), l.application_date DESC`,
     [subgroupCode]
   );
   const [members] = await db.pool.execute(
-    `SELECT id, full_name FROM members
-     WHERE subgroup_code = ? AND status = 'active' ORDER BY full_name`,
+    `SELECT ma.id AS account_id, ma.account_label, m.full_name FROM member_accounts ma
+     JOIN members m ON m.id = ma.member_id
+     WHERE ma.subgroup_code = ? AND m.status = 'active'
+       AND m.registration_fee_paid >= m.registration_fee_due
+     ORDER BY m.full_name, ma.account_number`,
     [subgroupCode]
   );
   const [meetings] = await db.pool.execute(
@@ -1960,23 +2281,48 @@ app.get('/subgroup/loans', allowRoles('subgroup_chairperson'), asyncRoute(async 
 app.post('/subgroup/loans', allowRoles('subgroup_chairperson'), asyncRoute(async (req, res) => {
   const subgroupCode = req.session.user.subgroupCode;
   if (!subgroupCodes.includes(subgroupCode)) throw new Error('This account is not assigned to a subgroup.');
-  const memberId = positiveId(req.body.member_id, 'Member');
+  const accountId = positiveId(req.body.account_id, 'Member account');
   const amount = nonZeroMoney(req.body.amount, 'Loan amount');
   const purpose = requiredText(req.body.purpose, 'Loan purpose', 500);
   const interestRate = Number(await setting('interest_rate', '12.0000'));
   const termMonths = positiveInteger(req.body.term_months || await setting('default_loan_term_months', '12'), 'Loan term');
   await transaction(async (connection) => {
-    const [members] = await connection.execute(
-      `SELECT id FROM members
-       WHERE id = ? AND subgroup_code = ? AND status = 'active' FOR UPDATE`,
-      [memberId, subgroupCode]
+    const [accounts] = await connection.execute(
+      `SELECT m.id AS member_id, m.registration_fee_paid, m.registration_fee_due
+       FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+       WHERE ma.id = ? AND ma.subgroup_code = ? AND m.status = 'active'
+       FOR UPDATE`,
+      [accountId, subgroupCode]
     );
-    if (!members.length) throw new Error('Choose an active member in your subgroup.');
+    if (!accounts.length) throw new Error('Choose an active account in your subgroup.');
+    const memberId = accounts[0].member_id;
+    await connection.execute('SELECT id FROM members WHERE id = ? FOR UPDATE', [memberId]);
+    if (!registrationFeeStatus(
+      accounts[0].registration_fee_paid,
+      accounts[0].registration_fee_due
+    ).complete) {
+      throw new Error('Complete the member’s registration fee before applying for a loan.');
+    }
+    const [[activeLoan]] = await connection.execute(
+      `SELECT id FROM loans WHERE member_id = ? AND status = 'active' AND balance > 0
+       LIMIT 1 FOR UPDATE`,
+      [memberId]
+    );
+    if (activeLoan) throw new Error('This member must clear their existing loan before applying for another loan.');
+    const [[savings]] = await connection.execute(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM transactions
+       WHERE account_id = ? AND transaction_type = 'savings' AND is_voided = FALSE`,
+      [accountId]
+    );
+    const maxLoanCents = maximumLoanCents(savings.total);
+    if (!loanAmountWithinSavingsLimit(amount, savings.total)) {
+      throw new Error(`The requested loan exceeds this account’s maximum of KES ${fromCents(maxLoanCents)} (three times its savings).`);
+    }
     await connection.execute(
       `INSERT INTO loans
-       (member_id, amount, interest_rate, term_months, application_date, purpose)
-       VALUES (?, ?, ?, ?, CURRENT_DATE, ?)`,
-      [memberId, amount, interestRate, termMonths, purpose]
+       (member_id, account_id, amount, interest_rate, term_months, application_date, purpose)
+       VALUES (?, ?, ?, ?, ?, CURRENT_DATE, ?)`,
+      [memberId, accountId, amount, interestRate, termMonths, purpose]
     );
   });
   redirectNotice(res, '/subgroup/loans', 'Subgroup loan application recorded.');
@@ -1988,13 +2334,17 @@ app.post('/subgroup/loans/:id/review', allowRoles('subgroup_chairperson'), async
   if (!['approved', 'rejected'].includes(req.body.decision)) throw new Error('Choose approve or reject.');
   await transaction(async (connection) => {
     const [loans] = await connection.execute(
-      `SELECT l.id, l.status FROM loans l
+      `SELECT l.id, l.status, m.registration_fee_paid, m.registration_fee_due FROM loans l
        JOIN members m ON m.id = l.member_id
-       WHERE l.id = ? AND m.subgroup_code = ? FOR UPDATE`,
+       JOIN member_accounts ma ON ma.id = l.account_id
+       WHERE l.id = ? AND ma.subgroup_code = ? FOR UPDATE`,
       [req.params.id, subgroupCode]
     );
     if (!loans.length || loans[0].status !== 'pending') {
       throw new Error('Only pending applications in your subgroup can be reviewed.');
+    }
+    if (!registrationFeeStatus(loans[0].registration_fee_paid, loans[0].registration_fee_due).complete) {
+      throw new Error('Complete the member’s registration fee before reviewing their loan.');
     }
     await connection.execute(
       'UPDATE loans SET status = ?, approval_date = CURRENT_DATE, approved_by = ? WHERE id = ?',
@@ -2065,14 +2415,25 @@ app.post('/subgroup/loans/:id/disburse',
 app.get('/subgroup/loans/:id/edit', allowRoles('subgroup_chairperson'), asyncRoute(async (req, res) => {
   const subgroupCode = req.session.user.subgroupCode;
   const [loans] = await db.pool.execute(
-    `SELECT l.* FROM loans l JOIN members m ON m.id = l.member_id
-     WHERE l.id = ? AND m.subgroup_code = ?
+    `SELECT l.*, m.registration_fee_paid, m.registration_fee_due, ma.account_label
+     FROM loans l JOIN members m ON m.id = l.member_id
+     JOIN member_accounts ma ON ma.id = l.account_id
+     WHERE l.id = ? AND ma.subgroup_code = ?
        AND l.status IN ('pending', 'approved') AND l.disbursed_at IS NULL`,
     [req.params.id, subgroupCode]
   );
   if (!loans.length) return res.status(404).render('error', { title: 'Loan not found', message: 'That editable loan could not be found in your subgroup.' });
+  if (!registrationFeeStatus(loans[0].registration_fee_paid, loans[0].registration_fee_due).complete) {
+    return res.status(409).render('error', {
+     title: 'Loan cannot be edited',
+     message: 'Complete the member’s registration fee before changing this loan.'
+    });
+  }
   const [members] = await db.pool.execute(
-    'SELECT id, full_name, status FROM members WHERE subgroup_code = ? ORDER BY full_name',
+    `SELECT ma.id AS account_id, ma.account_label, m.full_name, m.status
+     FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+     WHERE ma.subgroup_code = ? AND m.registration_fee_paid >= m.registration_fee_due
+     ORDER BY m.full_name, ma.account_number`,
     [subgroupCode]
   );
   res.render('finance/loan-form', {
@@ -2086,9 +2447,10 @@ app.get('/subgroup/loans/:id/edit', allowRoles('subgroup_chairperson'), asyncRou
 app.get('/subgroup/loans/:id/schedule', allowRoles('subgroup_chairperson'), asyncRoute(async (req, res) => {
   const subgroupCode = req.session.user.subgroupCode;
   const [loans] = await db.pool.execute(
-    `SELECT l.id, l.status, l.balance, m.full_name
+    `SELECT l.id, l.status, l.balance, m.full_name, ma.account_label
      FROM loans l JOIN members m ON m.id = l.member_id
-     WHERE l.id = ? AND m.subgroup_code = ?`,
+     JOIN member_accounts ma ON ma.id = l.account_id
+     WHERE l.id = ? AND ma.subgroup_code = ?`,
     [req.params.id, subgroupCode]
   );
   if (!loans.length) return res.status(404).render('error', { title: 'Loan not found', message: 'That loan could not be found in your subgroup.' });
@@ -2101,30 +2463,57 @@ app.get('/subgroup/loans/:id/schedule', allowRoles('subgroup_chairperson'), asyn
 
 app.post('/subgroup/loans/:id/edit', allowRoles('subgroup_chairperson'), asyncRoute(async (req, res) => {
   const subgroupCode = req.session.user.subgroupCode;
-  const memberId = positiveId(req.body.member_id, 'Member');
+  const accountId = positiveId(req.body.account_id, 'Member account');
   const amount = nonZeroMoney(req.body.amount, 'Loan amount');
   const purpose = requiredText(req.body.purpose, 'Loan purpose', 500);
   const termMonths = positiveInteger(req.body.term_months, 'Loan term');
   let wasApproved = false;
   await transaction(async (connection) => {
     const [loans] = await connection.execute(
-      `SELECT l.status FROM loans l JOIN members m ON m.id = l.member_id
-       WHERE l.id = ? AND m.subgroup_code = ?
+      `SELECT l.status, m.registration_fee_paid, m.registration_fee_due
+       FROM loans l JOIN members m ON m.id = l.member_id
+       JOIN member_accounts ma ON ma.id = l.account_id
+       WHERE l.id = ? AND ma.subgroup_code = ?
          AND l.status IN ('pending', 'approved') AND l.disbursed_at IS NULL FOR UPDATE`,
       [req.params.id, subgroupCode]
     );
     if (!loans.length) throw new Error('Only pending or approved undistributed loans in your subgroup can be edited.');
+    if (!registrationFeeStatus(loans[0].registration_fee_paid, loans[0].registration_fee_due).complete) {
+      throw new Error('Complete the member’s registration fee before changing their loan.');
+    }
     const [members] = await connection.execute(
-      `SELECT id FROM members
-       WHERE id = ? AND subgroup_code = ? AND status = 'active' FOR UPDATE`,
-      [memberId, subgroupCode]
+      `SELECT m.id AS member_id, m.registration_fee_paid, m.registration_fee_due
+       FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+       WHERE ma.id = ? AND ma.subgroup_code = ? AND m.status = 'active' FOR UPDATE`,
+      [accountId, subgroupCode]
     );
     if (!members.length) throw new Error('Choose an active member in your subgroup.');
+    if (!registrationFeeStatus(
+      members[0].registration_fee_paid,
+      members[0].registration_fee_due
+    ).complete) {
+      throw new Error('Complete the member’s registration fee before assigning them to a loan.');
+    }
+    const [[activeLoan]] = await connection.execute(
+      `SELECT id FROM loans
+       WHERE member_id = ? AND id <> ? AND status = 'active' AND balance > 0
+       LIMIT 1 FOR UPDATE`,
+      [members[0].member_id, req.params.id]
+    );
+    if (activeLoan) throw new Error('This member must clear their existing loan before receiving another loan.');
+    const [[savings]] = await connection.execute(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM transactions
+       WHERE account_id = ? AND transaction_type = 'savings' AND is_voided = FALSE`,
+      [accountId]
+    );
+    if (!loanAmountWithinSavingsLimit(amount, savings.total)) {
+      throw new Error(`The requested loan exceeds this account’s maximum of KES ${formattedMaximumLoan(savings.total)} (three times its savings).`);
+    }
     wasApproved = loans[0].status === 'approved';
     await connection.execute(
-      `UPDATE loans SET member_id = ?, amount = ?, term_months = ?, purpose = ?,
+      `UPDATE loans SET member_id = ?, account_id = ?, amount = ?, term_months = ?, purpose = ?,
        status = 'pending', approval_date = NULL, approved_by = NULL WHERE id = ?`,
-      [memberId, amount, termMonths, purpose, req.params.id]
+      [members[0].member_id, accountId, amount, termMonths, purpose, req.params.id]
     );
   });
   redirectNotice(res, '/subgroup/loans', wasApproved
@@ -2164,21 +2553,139 @@ app.post('/meetings', allowRoles('chairperson', 'secretary'), asyncRoute(async (
   redirectNotice(res, `/meetings/${result.insertId}`, 'Meeting scheduled.');
 }));
 
+app.get('/meetings/:id/edit', allowRoles('chairperson'), asyncRoute(async (req, res) => {
+  const meetingId = positiveId(req.params.id, 'Meeting');
+  const [meetings] = await db.pool.execute(
+    `SELECT id, title, description,
+       DATE_FORMAT(meeting_date, '%Y-%m-%dT%H:%i') AS meeting_date_input
+     FROM meetings WHERE id = ?`,
+    [meetingId]
+  );
+  if (!meetings.length) {
+    return res.status(404).render('error', {
+      title: 'Meeting not found',
+      message: 'That meeting could not be found.'
+    });
+  }
+  res.render('meetings/form', {
+    title: 'Update meeting',
+    meeting: meetings[0],
+    defaultMeetingDate: meetings[0].meeting_date_input
+  });
+}));
+
+app.post('/meetings/:id', allowRoles('chairperson'), asyncRoute(async (req, res) => {
+  const meetingId = positiveId(req.params.id, 'Meeting');
+  const title = requiredText(req.body.title, 'Meeting title', 180);
+  const meetingDate = typeof req.body.meeting_date === 'string' ? req.body.meeting_date.trim() : '';
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(meetingDate) || Number.isNaN(Date.parse(meetingDate))) {
+    throw new Error('Enter a valid meeting date and time.');
+  }
+  const description = typeof req.body.description === 'string' ? req.body.description.trim().slice(0, 5000) : '';
+  const meetingDay = meetingDate.slice(0, 10);
+
+  await transaction(async (connection) => {
+    const [meetings] = await connection.execute(
+      `SELECT id, DATE_FORMAT(meeting_date, '%Y-%m-%dT%H:%i') AS meeting_date_input,
+         DATE_FORMAT(meeting_date, '%Y-%m-%d') AS meeting_day
+       FROM meetings WHERE id = ? FOR UPDATE`,
+      [meetingId]
+    );
+    if (!meetings.length) {
+      throw Object.assign(new Error('That meeting could not be found.'), { status: 404 });
+    }
+
+    const [conflicts] = await connection.execute(
+      `SELECT id FROM meetings
+       WHERE DATE(meeting_date) = ? AND id <> ? LIMIT 1`,
+      [meetingDay, meetingId]
+    );
+    if (conflicts.length) {
+      throw Object.assign(
+        new Error('Another meeting is already scheduled on that date. Choose a different date.'),
+        { status: 409 }
+      );
+    }
+
+    if (meetings[0].meeting_day !== meetingDay) {
+      await cancelWeeklyMeetingOccurrence(connection, meetingId, req.session.user.id);
+    }
+    await connection.execute(
+      'UPDATE meetings SET title = ?, meeting_date = ?, description = ? WHERE id = ?',
+      [title, meetingDate.replace('T', ' ') + ':00', description || null, meetingId]
+    );
+    if (meetings[0].meeting_day !== meetingDay) {
+      await recalculateCashbookCarryForwards(connection);
+    }
+  });
+
+  redirectNotice(res, `/meetings/${meetingId}`, 'Meeting details updated.');
+}));
+
 app.get('/meetings/:id', allowRoles('chairperson', 'secretary'), asyncRoute(async (req, res) => {
   const [meetings] = await db.pool.execute('SELECT * FROM meetings WHERE id = ?', [req.params.id]);
   if (!meetings.length) return res.status(404).render('error', { title: 'Meeting not found', message: 'That meeting could not be found.' });
   const [members] = await db.pool.execute(
-    `SELECT m.id, m.full_name, a.status
-    FROM members m
+    `SELECT m.id AS member_id, m.full_name, ma.id AS account_id,
+      ma.account_label, ma.subgroup_code, a.status
+    FROM member_accounts ma JOIN members m ON m.id = ma.member_id
     LEFT JOIN attendance a
-     ON a.member_id = m.id
+     ON a.account_id = ma.id
      AND a.meeting_id = ?
     WHERE m.status = 'active'
       OR a.id IS NOT NULL
-    ORDER BY m.full_name`,
+    ORDER BY m.full_name, ma.subgroup_code, ma.account_number`,
     [req.params.id]
   );
   res.render('meetings/show', { title: meetings[0].title, meeting: meetings[0], members });
+}));
+
+app.post('/meetings/:id/delete', allowRoles('chairperson'), asyncRoute(async (req, res) => {
+  const meetingId = positiveId(req.params.id, 'Meeting');
+  await transaction(async (connection) => {
+    const [meetings] = await connection.execute(
+      'SELECT id, minutes FROM meetings WHERE id = ? FOR UPDATE',
+      [meetingId]
+    );
+    if (!meetings.length) {
+      throw Object.assign(new Error('That meeting could not be found.'), { status: 404 });
+    }
+
+    const [[activity]] = await connection.execute(
+      `SELECT
+         (SELECT COUNT(*) FROM attendance WHERE meeting_id = ?) AS attendance_count,
+         (SELECT COUNT(*) FROM attendance_fines
+          WHERE absence_meeting_id = ? OR paid_meeting_id = ?) AS fine_count,
+         (SELECT COUNT(*) FROM subgroup_member_meeting_records WHERE meeting_id = ?) AS member_record_count,
+         (SELECT COUNT(*) FROM subgroup_member_meeting_revisions WHERE meeting_id = ?) AS member_revision_count,
+         (SELECT COUNT(*) FROM subgroup_meeting_notes WHERE meeting_id = ?) AS subgroup_note_count,
+         (SELECT COUNT(*) FROM subgroup_cashbook_submissions WHERE meeting_id = ?) AS submission_count,
+         (SELECT COUNT(*) FROM subgroup_cashbook_revisions WHERE meeting_id = ?) AS cashbook_revision_count,
+         (SELECT COUNT(*) FROM transactions WHERE meeting_id = ?) AS transaction_count,
+         (SELECT COUNT(*) FROM loan_repayments WHERE meeting_id = ?) AS repayment_count`,
+      [
+        meetingId, meetingId, meetingId, meetingId, meetingId,
+        meetingId, meetingId, meetingId, meetingId, meetingId
+      ]
+    );
+    const hasActivity = Object.values(activity).some((count) => Number(count) > 0) ||
+      Boolean(meetings[0].minutes && meetings[0].minutes.trim());
+    if (hasActivity) {
+      throw Object.assign(
+        new Error('This meeting has attendance, minutes, subgroup records, or financial activity and cannot be deleted. Reschedule it instead to preserve its records.'),
+        { status: 409 }
+      );
+    }
+
+    await cancelWeeklyMeetingOccurrence(connection, meetingId, req.session.user.id);
+    await connection.execute('DELETE FROM meetings WHERE id = ?', [meetingId]);
+    await recalculateCashbookCarryForwards(connection);
+  });
+  redirectNotice(
+    res,
+    '/meetings',
+    'Meeting deleted. Any matching future Thursday occurrence will not be automatically recreated.'
+  );
 }));
 
 app.post('/meetings/:id/attendance', allowRoles('chairperson', 'secretary'), asyncRoute(async (req, res) => {
@@ -2200,20 +2707,21 @@ app.post('/meetings/:id/attendance', allowRoles('chairperson', 'secretary'), asy
     // Include active members and inactive members who already
     // have an attendance record for this particular meeting.
     const [members] = await connection.execute(
-      `SELECT m.id, m.full_name, m.subgroup_code, a.status AS saved_status
-       FROM members m
+      `SELECT m.id, m.full_name, ma.id AS account_id, ma.subgroup_code,
+         a.status AS saved_status
+       FROM member_accounts ma JOIN members m ON m.id = ma.member_id
        LEFT JOIN attendance a
-         ON a.member_id = m.id
+         ON a.account_id = ma.id
          AND a.meeting_id = ?
        WHERE m.status = 'active'
           OR a.id IS NOT NULL
-       ORDER BY m.id
+       ORDER BY m.id, ma.subgroup_code, ma.account_number
        FOR UPDATE`,
       [meetingId]
     );
 
     for (const member of members) {
-      const rawValue = submittedAttendanceStatus(req.body, member.id);
+      const rawValue = submittedAttendanceStatus(req.body, member.account_id);
 
       let submittedStatus;
 
@@ -2227,17 +2735,17 @@ app.post('/meetings/:id/attendance', allowRoles('chairperson', 'secretary'), asy
 
       if (!['present', 'absent', 'excused'].includes(submittedStatus)) {
         throw new Error(
-          `Invalid attendance status "${submittedStatus}" for member ID ${member.id}.`
+          `Invalid attendance status "${submittedStatus}" for account ID ${member.account_id}.`
         );
       }
 
       await connection.execute(
         `INSERT INTO attendance
-          (meeting_id, member_id, status)
-         VALUES (?, ?, ?)
+          (meeting_id, member_id, account_id, status)
+         VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
           status = VALUES(status)`,
-        [meetingId, member.id, submittedStatus]
+        [meetingId, member.id, member.account_id, submittedStatus]
       );
       await applyAttendanceFinancialRules(
         connection, meetingId, member, submittedStatus, req.session.user.id
@@ -2299,6 +2807,321 @@ const upload = multer({
     callback(null, true);
   }
 });
+
+const receiptUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, callback) => callback(null, uploadDirectory),
+    filename: (_req, file, callback) => callback(
+      null,
+      `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase().slice(0, 10)}`
+    )
+  }),
+  limits: { fileSize: maxUploadBytes, files: 1 },
+  fileFilter: (_req, file, callback) => {
+    if (!new Set(['image/jpeg', 'image/png']).has(file.mimetype)) {
+      return callback(new Error('Receipt OCR currently accepts JPG or PNG images only.'));
+    }
+    callback(null, true);
+  }
+});
+
+async function extractReceiptText(filePath) {
+  const { stdout } = await execFileAsync(
+    process.env.TESSERACT_PATH || 'tesseract',
+    [filePath, 'stdout', '-l', 'eng'],
+    { timeout: 20000, maxBuffer: 1024 * 1024, windowsHide: true }
+  );
+  const text = stdout.trim().slice(0, maxReceiptTextLength);
+  if (!text) throw new Error('No readable text was found in the receipt image.');
+  return text;
+}
+
+async function sendExpenseNotification(expenseId) {
+  const [expenses] = await db.pool.execute(
+    `SELECT e.id, e.subgroup_code, e.amount, e.description, e.extracted_text
+     FROM subgroup_expenses e
+     WHERE e.id = ? AND e.status = 'approved'`,
+    [expenseId]
+  );
+  if (!expenses.length) throw new Error('The approved expense could not be found.');
+  const expense = expenses[0];
+  await db.pool.execute(
+    `UPDATE subgroup_expenses
+     SET sms_status = 'failed', sms_error = 'Delivery did not complete; a retry may be required.'
+     WHERE id = ?`,
+    [expenseId]
+  );
+  const [members] = await db.pool.execute(
+    `SELECT DISTINCT m.phone FROM member_accounts ma
+     JOIN members m ON m.id = ma.member_id
+     WHERE ma.subgroup_code = ? AND m.status = 'active'
+       AND m.phone IS NOT NULL AND m.phone <> ''`,
+    [expense.subgroup_code]
+  );
+  if (!members.length) {
+    const error = 'No subgroup member phone numbers are available for the expense notification.';
+    await db.pool.execute(
+      'UPDATE subgroup_expenses SET sms_error = ? WHERE id = ?',
+      [error, expenseId]
+    );
+    throw new Error(error);
+  }
+  const receiptExcerpt = String(expense.extracted_text || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+  const body = [
+    `Subgroup ${expense.subgroup_code} expense approved: KES ${Number(expense.amount).toFixed(2)}.`,
+    expense.description,
+    receiptExcerpt ? `Receipt: ${receiptExcerpt}` : ''
+  ].filter(Boolean).join(' ');
+  const failures = [];
+  for (const member of members) {
+    try {
+      await sendGalatextSms({ to: member.phone, body });
+    } catch (error) {
+      failures.push(`${member.phone}: ${error.message}`);
+    }
+  }
+  if (failures.length) {
+    const message = failures.join('; ').slice(0, 500);
+    await db.pool.execute(
+      `UPDATE subgroup_expenses SET sms_status = 'failed', sms_error = ? WHERE id = ?`,
+      [message, expenseId]
+    );
+    throw new Error(`SMS failed for ${failures.length} member(s): ${message}`);
+  }
+  await db.pool.execute(
+    `UPDATE subgroup_expenses SET sms_status = 'sent', sms_error = NULL WHERE id = ?`,
+    [expenseId]
+  );
+}
+
+app.get('/subgroup/expenses', allowRoles(
+  'subgroup_secretary', 'subgroup_chairperson', 'chairperson', 'financial_secretary'
+), asyncRoute(async (req, res) => {
+  const subgroupCode = ['subgroup_secretary', 'subgroup_chairperson'].includes(req.session.user.role)
+    ? req.session.user.subgroupCode
+    : subgroupCodes.includes(req.query.subgroup) ? req.query.subgroup : null;
+  if (['subgroup_secretary', 'subgroup_chairperson'].includes(req.session.user.role)
+      && !subgroupCodes.includes(subgroupCode)) {
+    throw new Error('This account is not assigned to a subgroup.');
+  }
+  const [meetings] = await db.pool.execute(
+    `SELECT id, title, meeting_date FROM meetings
+     WHERE meeting_date <= DATE_ADD(CURRENT_DATE, INTERVAL 14 DAY)
+     ORDER BY meeting_date DESC LIMIT 40`
+  );
+  const [expenses] = subgroupCode
+    ? await db.pool.execute(
+      `SELECT e.*, m.title AS meeting_title, u.full_name AS submitter_name,
+         c.full_name AS chairperson_name, f.full_name AS financial_secretary_name
+       FROM subgroup_expenses e JOIN meetings m ON m.id = e.meeting_id
+       LEFT JOIN users u ON u.id = e.submitted_by
+       LEFT JOIN users c ON c.id = e.chairperson_approved_by
+       LEFT JOIN users f ON f.id = e.financial_secretary_approved_by
+       WHERE e.subgroup_code = ? ORDER BY e.created_at DESC`,
+      [subgroupCode]
+    )
+    : await db.pool.execute(
+      `SELECT e.*, m.title AS meeting_title, u.full_name AS submitter_name,
+         c.full_name AS chairperson_name, f.full_name AS financial_secretary_name
+       FROM subgroup_expenses e JOIN meetings m ON m.id = e.meeting_id
+       LEFT JOIN users u ON u.id = e.submitted_by
+       LEFT JOIN users c ON c.id = e.chairperson_approved_by
+       LEFT JOIN users f ON f.id = e.financial_secretary_approved_by
+       ORDER BY e.created_at DESC`
+    );
+  res.render('subgroups/expenses', {
+    title: 'Subgroup expenses', expenses, meetings,
+    subgroupCode,
+    maxUploadBytes,
+    canSubmit: req.session.user.role === 'subgroup_secretary',
+    canApprove: ['chairperson', 'financial_secretary'].includes(req.session.user.role)
+  });
+}));
+
+app.post('/subgroup/expenses', allowRoles('subgroup_secretary'), (req, res, next) => {
+  receiptUpload.single('receipt')(req, res, async (uploadError) => {
+    if (uploadError) {
+      return res.status(400).render('error', {
+        title: 'Receipt upload failed',
+        message: uploadError.message
+      });
+    }
+    if (!validCsrfToken(req, req.body && req.body._csrf)) {
+      if (req.file) fs.unlink(req.file.path, (error) => {
+        if (error) console.error('Unable to remove rejected receipt upload:', error);
+      });
+      return res.status(403).render('error', {
+        title: 'Page expired',
+        message: 'This form could not be verified. Refresh the page and try again.'
+      });
+    }
+    if (!req.file) {
+      return res.status(400).render('error', {
+        title: 'Receipt required',
+        message: 'Choose a JPG or PNG receipt image.'
+      });
+    }
+    try {
+      const subgroupCode = req.session.user.subgroupCode;
+      if (!subgroupCodes.includes(subgroupCode)) {
+        throw new Error('This account is not assigned to a subgroup.');
+      }
+      const meetingId = positiveId(req.body.meeting_id, 'Meeting');
+      const amount = nonZeroMoney(req.body.amount, 'Expense amount');
+      const description = requiredText(req.body.description, 'Expense description', 500);
+      const extractedText = await extractReceiptText(req.file.path);
+      const [meetings] = await db.pool.execute(
+        'SELECT id FROM meetings WHERE id = ?',
+        [meetingId]
+      );
+      if (!meetings.length) throw new Error('Choose a valid meeting.');
+      await db.pool.execute(
+        `INSERT INTO subgroup_expenses
+         (meeting_id, subgroup_code, amount, description, extracted_text,
+          original_name, stored_name, mime_type, file_size, submitted_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          meetingId, subgroupCode, amount, description, extractedText,
+          req.file.originalname.slice(0, 255), path.basename(req.file.filename),
+          req.file.mimetype, req.file.size, req.session.user.id
+        ]
+      );
+      redirectNotice(res, '/subgroup/expenses', 'Receipt uploaded and OCR text saved for review by both officials.');
+    } catch (error) {
+      fs.unlink(req.file.path, (unlinkError) => {
+        if (unlinkError) console.error('Unable to remove failed receipt upload:', unlinkError);
+      });
+      next(error);
+    }
+  });
+});
+
+app.get('/subgroup/expenses/:id/receipt', allowRoles(
+  'subgroup_secretary', 'subgroup_chairperson', 'chairperson', 'financial_secretary'
+), asyncRoute(async (req, res) => {
+  const expenseId = positiveId(req.params.id, 'Expense');
+  const [expenses] = await db.pool.execute(
+    'SELECT subgroup_code, stored_name, original_name FROM subgroup_expenses WHERE id = ?',
+    [expenseId]
+  );
+  const expense = expenses[0];
+  if (!expense) return res.status(404).render('error', { title: 'Receipt not found', message: 'That receipt could not be found.' });
+  if (['subgroup_secretary', 'subgroup_chairperson'].includes(req.session.user.role)
+      && req.session.user.subgroupCode !== expense.subgroup_code) {
+    return res.status(404).render('error', { title: 'Receipt not found', message: 'That receipt could not be found.' });
+  }
+  const filePath = path.join(uploadDirectory, path.basename(expense.stored_name));
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).render('error', { title: 'Receipt file unavailable', message: 'The receipt record exists, but its stored file is missing.' });
+  }
+  res.download(filePath, expense.original_name);
+}));
+
+app.post('/subgroup/expenses/:id/approve', allowRoles(
+  'chairperson', 'financial_secretary'
+), asyncRoute(async (req, res) => {
+  const expenseId = positiveId(req.params.id, 'Expense');
+  const amount = nonZeroMoney(req.body.amount, 'Expense amount');
+  const description = requiredText(req.body.description, 'Expense description', 500);
+  const extractedText = requiredText(req.body.extracted_text, 'Verified receipt text', maxReceiptTextLength);
+  const readyToNotify = await transaction(async (connection) => {
+    const [rows] = await connection.execute(
+      'SELECT * FROM subgroup_expenses WHERE id = ? FOR UPDATE',
+      [expenseId]
+    );
+    const expense = rows[0];
+    if (!expense) throw Object.assign(new Error('That expense could not be found.'), { status: 404 });
+    if (expense.status !== 'pending') throw new Error('Only pending expenses can be approved.');
+    const isChair = req.session.user.role === 'chairperson';
+    const ownApproval = isChair
+      ? expense.chairperson_approved_by
+      : expense.financial_secretary_approved_by;
+    if (ownApproval) throw new Error('You have already approved this expense.');
+    if ((expense.chairperson_approved_by || expense.financial_secretary_approved_by)
+        && (toCents(amount) !== toCents(expense.amount)
+          || description !== expense.description
+          || extractedText !== expense.extracted_text)) {
+      throw new Error('The receipt details were already approved by the other official and cannot be changed during your approval.');
+    }
+    const approvalState = nextExpenseApprovalState(
+      req.session.user.role,
+      expense.chairperson_approved_by,
+      expense.financial_secretary_approved_by
+    );
+    const bothApproved = approvalState.complete;
+    const fields = isChair
+      ? 'chairperson_approved_by = ?, chairperson_approved_at = NOW()'
+      : 'financial_secretary_approved_by = ?, financial_secretary_approved_at = NOW()';
+    await connection.execute(
+      `UPDATE subgroup_expenses SET amount = ?, description = ?, extracted_text = ?,
+       ${fields}, status = ? WHERE id = ?`,
+      [
+        amount, description, extractedText, req.session.user.id,
+        bothApproved ? 'approved' : 'pending', expenseId
+      ]
+    );
+    if (bothApproved) {
+      const [ledger] = await connection.execute(
+        `INSERT INTO transactions
+         (transaction_type, amount, transaction_date, description, related_id, meeting_id, created_by)
+         VALUES ('expense', ?, NOW(), ?, ?, ?, ?)`,
+        [
+          amount, `Subgroup ${expense.subgroup_code} expense — ${description}`,
+          expenseId, expense.meeting_id, req.session.user.id
+        ]
+      );
+      await connection.execute(
+        'UPDATE subgroup_expenses SET transaction_id = ? WHERE id = ?',
+        [ledger.insertId, expenseId]
+      );
+      await connection.execute(
+        `INSERT INTO subgroup_cashbook_submissions (meeting_id, subgroup_code, pending_changes)
+         VALUES (?, ?, TRUE)
+         ON DUPLICATE KEY UPDATE pending_changes = TRUE`,
+        [expense.meeting_id, expense.subgroup_code]
+      );
+      await recalculateCashbookCarryForwards(connection);
+    }
+    return bothApproved;
+  });
+  if (readyToNotify) {
+    try {
+      await sendExpenseNotification(expenseId);
+    } catch (error) {
+      console.error('Approved subgroup expense SMS failed:', error.message);
+      return redirectNotice(
+        res, '/subgroup/expenses',
+        `Expense approved and added to the cashbook, but subgroup SMS failed: ${error.message}`,
+        'error'
+      );
+    }
+  }
+  redirectNotice(
+    res, '/subgroup/expenses',
+    readyToNotify
+      ? 'Expense approved by both officials, added to the cashbook, and receipt details sent to subgroup members.'
+      : 'Your approval is recorded; the second official must approve before the expense is posted or members are notified.'
+  );
+}));
+
+app.post('/subgroup/expenses/:id/retry-sms', allowRoles(
+  'chairperson', 'financial_secretary'
+), asyncRoute(async (req, res) => {
+  const expenseId = positiveId(req.params.id, 'Expense');
+  const [result] = await db.pool.execute(
+    `SELECT id FROM subgroup_expenses
+     WHERE id = ? AND status = 'approved' AND sms_status = 'failed'`,
+    [expenseId]
+  );
+  if (!result.length) throw new Error('Only an approved expense with a failed SMS can be retried.');
+  try {
+    await sendExpenseNotification(expenseId);
+  } catch (error) {
+    console.error('Subgroup expense SMS retry failed:', error.message);
+    return redirectNotice(res, '/subgroup/expenses', `SMS retry failed: ${error.message}`, 'error');
+  }
+  redirectNotice(res, '/subgroup/expenses', 'Expense receipt details sent to subgroup members.');
+}));
 
 app.get('/documents', allowRoles('chairperson', 'secretary'), asyncRoute(async (req, res) => {
   const [documents] = await db.pool.execute(
@@ -2376,7 +3199,7 @@ app.get('/finance/contributions', allowRoles('chairperson', 'financial_secretary
     [configRows[0].effective_from]
   );
   const [submissions] = await db.pool.execute(
-    `SELECT meeting_id, subgroup_code, fines, socials, savings, loan_return, loan_taken,
+    `SELECT meeting_id, subgroup_code, fines, socials, savings, loan_return, loan_taken, expenses,
        submitted_at, pending_changes, updated_at
      FROM subgroup_cashbook_submissions WHERE submitted_at IS NOT NULL
      ORDER BY meeting_id, subgroup_code`
@@ -2414,7 +3237,7 @@ app.get('/finance/contributions/report.pdf', allowRoles('chairperson', 'financia
     const placeholders = allMeetings.map(() => '?').join(', ');
     [submissions] = await db.pool.execute(
       `SELECT meeting_id, subgroup_code, fines, socials, savings, loan_return,
-         loan_taken, submitted_at, pending_changes, updated_at
+         loan_taken, expenses, submitted_at, pending_changes, updated_at
        FROM subgroup_cashbook_submissions
        WHERE submitted_at IS NOT NULL AND meeting_id IN (${placeholders})
        ORDER BY meeting_id, subgroup_code`,
@@ -2447,8 +3270,9 @@ app.get('/finance/contributions/report.pdf', allowRoles('chairperson', 'financia
       socials: sum.socials + toCents(subgroup.socials),
       savings: sum.savings + toCents(subgroup.savings),
       loan_return: sum.loan_return + toCents(subgroup.loan_return),
-      loan_taken: sum.loan_taken + toCents(subgroup.loan_taken)
-    }), { fines: 0, socials: 0, savings: 0, loan_return: 0, loan_taken: 0 });
+      loan_taken: sum.loan_taken + toCents(subgroup.loan_taken),
+      expenses: sum.expenses + toCents(subgroup.expenses)
+    }), { fines: 0, socials: 0, savings: 0, loan_return: 0, loan_taken: 0, expenses: 0 });
     const currentCount = subgroupReports.filter((subgroup) => subgroup.submitted && !subgroup.pendingChanges).length;
     const pending = subgroupReports.some((subgroup) => subgroup.pendingChanges);
     const status = !subgroupReports.length ? 'No meetings'
@@ -2466,32 +3290,33 @@ app.get('/finance/contributions/report.pdf', allowRoles('chairperson', 'financia
     socials: sum.socials + toCents(subgroup.socials),
     savings: sum.savings + toCents(subgroup.savings),
     loan_return: sum.loan_return + toCents(subgroup.loan_return),
-    loan_taken: sum.loan_taken + toCents(subgroup.loan_taken)
-  }), { fines: 0, socials: 0, savings: 0, loan_return: 0, loan_taken: 0 });
+    loan_taken: sum.loan_taken + toCents(subgroup.loan_taken),
+    expenses: sum.expenses + toCents(subgroup.expenses)
+  }), { fines: 0, socials: 0, savings: 0, loan_return: 0, loan_taken: 0, expenses: 0 });
   const formatMoney = (value) => `${res.locals.currency} ${Number(value).toFixed(2)}`;
   const periodSubheading = `${period.label} · ${period.start} to ${period.end} · ${periodMeetings.length} meeting(s)`;
   sendPdfTable(
     res,
     `group-transactions-${period.filename}.pdf`,
-    'Weekly group transactions',
+    'Group transactions',
     `${periodSubheading} · Opening ${formatMoney(openingBalance)} · Closing ${formatMoney(closingBalance)}`,
     [
       { label: 'Subgroup', width: 90 }, { label: 'Report status', width: 145 },
       { label: 'Fines', width: 85 }, { label: 'Socials', width: 85 },
       { label: 'Savings', width: 85 }, { label: 'Loan return', width: 95 },
-      { label: 'Loan taken', width: 95 }
+      { label: 'Loan taken', width: 95 }, { label: 'Expenses', width: 85 }
     ],
     reportRows.map((subgroup) => [
       `Subgroup ${subgroup.code}`, subgroup.status,
       formatMoney(subgroup.fines), formatMoney(subgroup.socials),
       formatMoney(subgroup.savings), formatMoney(subgroup.loan_return),
-      formatMoney(subgroup.loan_taken)
+      formatMoney(subgroup.loan_taken), formatMoney(subgroup.expenses)
     ]),
     [[
       'GROUP TOTAL', '',
       formatMoney(fromCents(groupTotals.fines)), formatMoney(fromCents(groupTotals.socials)),
       formatMoney(fromCents(groupTotals.savings)), formatMoney(fromCents(groupTotals.loan_return)),
-      formatMoney(fromCents(groupTotals.loan_taken))
+      formatMoney(fromCents(groupTotals.loan_taken)), formatMoney(fromCents(groupTotals.expenses))
     ]]
   );
 }));
@@ -2520,7 +3345,7 @@ app.get('/finance/contributions/:id/report.pdf', allowRoles('chairperson', 'fina
   const placeholders = meetingIds.map(() => '?').join(', ');
   const [submissions] = await db.pool.execute(
     `SELECT meeting_id, subgroup_code, fines, socials, savings, loan_return,
-       loan_taken, submitted_at, pending_changes
+       loan_taken, expenses, submitted_at, pending_changes
      FROM subgroup_cashbook_submissions
      WHERE submitted_at IS NOT NULL AND meeting_id IN (${placeholders})
      ORDER BY meeting_id, subgroup_code`,
@@ -2542,20 +3367,20 @@ app.get('/finance/contributions/:id/report.pdf', allowRoles('chairperson', 'fina
       { label: 'Subgroup', width: 120 }, { label: 'Report status', width: 130 },
       { label: 'Fines', width: 85 }, { label: 'Socials', width: 85 },
       { label: 'Savings', width: 85 }, { label: 'Loan return', width: 95 },
-      { label: 'Loan taken', width: 95 }
+      { label: 'Loan taken', width: 95 }, { label: 'Expenses', width: 85 }
     ],
     report.subgroups.map((subgroup) => [
       `Subgroup ${subgroup.code}`,
       statusText(subgroup),
       formatMoney(subgroup.fines), formatMoney(subgroup.socials),
       formatMoney(subgroup.savings), formatMoney(subgroup.loan_return),
-      formatMoney(subgroup.loan_taken)
+      formatMoney(subgroup.loan_taken), formatMoney(subgroup.expenses)
     ]),
     [[
       'GROUP TOTAL', '',
       formatMoney(report.summary.fine), formatMoney(report.summary.social),
       formatMoney(report.summary.savings), formatMoney(report.summary.loan_return),
-      formatMoney(report.summary.loans_disbursed)
+      formatMoney(report.summary.loans_disbursed), formatMoney(report.summary.expenses)
     ]]
   );
 }));
@@ -2570,26 +3395,36 @@ app.get('/finance/cashbook/:id', allowRoles('chairperson', 'treasurer'), asyncRo
     [meetingId]
   );
   const [members] = await db.pool.execute(
-    `SELECT m.id, m.full_name, COALESCE(c.fine, 0) AS fine, COALESCE(c.social, 0) AS social,
+    `SELECT m.id AS member_id, ma.id AS account_id, ma.account_label, ma.subgroup_code,
+       m.full_name, m.registration_fee_paid, m.registration_fee_due,
+       COALESCE(c.fine, 0) AS fine, COALESCE(c.social, 0) AS social,
        COALESCE(c.savings, 0) AS savings, COALESCE(r.loan_return, 0) AS loan_return
-     FROM members m
+     FROM member_accounts ma JOIN members m ON m.id = ma.member_id
      LEFT JOIN (
-       SELECT c.member_id,
+       SELECT c.account_id,
          SUM(IF(c.category = 'fine', c.amount, 0)) AS fine,
          SUM(IF(c.category = 'social', c.amount, 0)) AS social,
          SUM(IF(c.category = 'savings', c.amount, 0)) AS savings
        FROM contributions c JOIN transactions t ON t.id = c.transaction_id
-       WHERE t.meeting_id = ? AND t.is_voided = FALSE GROUP BY c.member_id
-     ) c ON c.member_id = m.id
+       WHERE t.meeting_id = ? AND t.is_voided = FALSE GROUP BY c.account_id
+     ) c ON c.account_id = ma.id
      LEFT JOIN (
-       SELECT l.member_id, SUM(r.amount) AS loan_return
+       SELECT l.account_id, SUM(r.amount) AS loan_return
        FROM loan_repayments r JOIN loans l ON l.id = r.loan_id
        JOIN transactions t ON t.id = r.transaction_id
-       WHERE r.meeting_id = ? AND t.is_voided = FALSE GROUP BY l.member_id
-     ) r ON r.member_id = m.id
-     WHERE m.status = 'active' ORDER BY m.full_name`,
+       WHERE r.meeting_id = ? AND t.is_voided = FALSE GROUP BY l.account_id
+     ) r ON r.account_id = ma.id
+     WHERE m.status = 'active' ORDER BY m.full_name, ma.subgroup_code, ma.account_number`,
     [meetingId, meetingId]
   );
+  members.forEach((member) => {
+    member.registration_fee_complete = registrationFeeStatus(
+      member.registration_fee_paid,
+      member.registration_fee_due
+    ).complete;
+    member.financial_eligible = member.registration_fee_complete
+      && subgroupCodes.includes(member.subgroup_code);
+  });
   const totals = await meetingCashTotals(db.pool, meetingId);
   res.render('finance/cashbook', {
     title: 'Meeting cashbook',
@@ -2605,29 +3440,43 @@ app.post('/finance/cashbook/:id', allowRoles('chairperson', 'treasurer'), asyncR
   await transaction(async (connection) => {
     await ensureMeetingCashbook(connection, meetingId, req.session.user.id);
     const [members] = await connection.execute(
-      "SELECT id, full_name, subgroup_code FROM members WHERE status = 'active' ORDER BY id FOR UPDATE"
+      `SELECT m.id, m.full_name, ma.id AS account_id, ma.subgroup_code,
+         m.registration_fee_paid, m.registration_fee_due
+       FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+       WHERE m.status = 'active' ORDER BY m.id, ma.subgroup_code, ma.account_number FOR UPDATE`
     );
     for (const member of members) {
       const amounts = Object.fromEntries(categories.map((category) => [
         category,
-        positiveMoney(req.body[`${category}_${member.id}`] || '0.00', category)
+        positiveMoney(req.body[`${category}_${member.account_id}`] || '0.00', category)
       ]));
       const amountsInCents = Object.fromEntries(
         categories.map((category) => [category, toCents(amounts[category])])
       );
+      const hasFinancialEntry = Object.values(amountsInCents).some((amount) => amount > 0);
+      const feeComplete = registrationFeeStatus(
+        member.registration_fee_paid,
+        member.registration_fee_due
+      ).complete;
+      if (hasFinancialEntry && !feeComplete) {
+        throw new Error(`Complete the registration fee before recording financial entries for ${member.full_name}.`);
+      }
+      if (hasFinancialEntry && !subgroupCodes.includes(member.subgroup_code)) {
+        throw new Error(`Assign ${member.full_name} to a subgroup before recording financial entries.`);
+      }
       if (Object.values(amountsInCents).some((amount) => amount > 0) && subgroupCodes.includes(member.subgroup_code)) {
         const [records] = await connection.execute(
           `SELECT fine, social, savings, loan_return FROM subgroup_member_meeting_records
-           WHERE meeting_id = ? AND member_id = ? FOR UPDATE`,
-          [meetingId, member.id]
+           WHERE meeting_id = ? AND account_id = ? FOR UPDATE`,
+          [meetingId, member.account_id]
         );
         if (records.length) {
           await connection.execute(
             `INSERT INTO subgroup_member_meeting_revisions
-             (meeting_id, member_id, subgroup_code, fine, social, savings, loan_return, changed_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             (meeting_id, member_id, account_id, subgroup_code, fine, social, savings, loan_return, changed_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
-              meetingId, member.id, member.subgroup_code, records[0].fine, records[0].social,
+              meetingId, member.id, member.account_id, member.subgroup_code, records[0].fine, records[0].social,
               records[0].savings, records[0].loan_return, req.session.user.id
             ]
           );
@@ -2637,12 +3486,12 @@ app.post('/finance/cashbook/:id', allowRoles('chairperson', 'treasurer'), asyncR
         const amount = amounts[category];
         if (Number(amount) === 0) continue;
         const [ledger] = await connection.execute(
-          'INSERT INTO transactions (transaction_type, amount, transaction_date, description, related_id, meeting_id, created_by) VALUES (?, ?, NOW(), ?, ?, ?, ?)',
-          [category, amount, `${category[0].toUpperCase()}${category.slice(1)} — ${member.full_name}`, member.id, meetingId, req.session.user.id]
+          'INSERT INTO transactions (transaction_type, amount, transaction_date, description, related_id, account_id, meeting_id, created_by) VALUES (?, ?, NOW(), ?, ?, ?, ?, ?)',
+          [category, amount, `${category[0].toUpperCase()}${category.slice(1)} — ${member.full_name}`, member.id, member.account_id, meetingId, req.session.user.id]
         );
         await connection.execute(
-          'INSERT INTO contributions (member_id, amount, category, contribution_date, transaction_id) VALUES (?, ?, ?, NOW(), ?)',
-          [member.id, amount, category, ledger.insertId]
+          'INSERT INTO contributions (member_id, account_id, amount, category, contribution_date, transaction_id) VALUES (?, ?, ?, ?, NOW(), ?)',
+          [member.id, member.account_id, amount, category, ledger.insertId]
         );
       }
 
@@ -2650,9 +3499,9 @@ app.post('/finance/cashbook/:id', allowRoles('chairperson', 'treasurer'), asyncR
       if (Number(loanReturn) > 0) {
         const [loans] = await connection.execute(
           `SELECT id, balance FROM loans
-           WHERE member_id = ? AND status = 'active' AND balance > 0
+           WHERE account_id = ? AND status = 'active' AND balance > 0
            ORDER BY application_date, id FOR UPDATE`,
-          [member.id]
+          [member.account_id]
         );
         let remainingCents = toCents(loanReturn);
         const outstandingCents = loans.reduce((total, loan) => total + toCents(loan.balance), 0);
@@ -2670,13 +3519,13 @@ app.post('/finance/cashbook/:id', allowRoles('chairperson', 'treasurer'), asyncR
       if (subgroupCodes.includes(member.subgroup_code) && Object.values(amountsInCents).some((amount) => amount > 0)) {
         await connection.execute(
           `INSERT INTO subgroup_member_meeting_records
-           (meeting_id, member_id, subgroup_code, fine, social, savings, loan_return, updated_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           (meeting_id, member_id, account_id, subgroup_code, fine, social, savings, loan_return, updated_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON DUPLICATE KEY UPDATE fine = fine + VALUES(fine), social = social + VALUES(social),
              savings = savings + VALUES(savings), loan_return = loan_return + VALUES(loan_return),
              updated_by = VALUES(updated_by)`,
           [
-            meetingId, member.id, member.subgroup_code,
+            meetingId, member.id, member.account_id, member.subgroup_code,
             amounts.fine, amounts.social, amounts.savings, amounts.loan_return, req.session.user.id
           ]
         );
@@ -2696,13 +3545,20 @@ app.post('/finance/cashbook/:id', allowRoles('chairperson', 'treasurer'), asyncR
 app.get('/finance/loans', allowRoles('chairperson', 'treasurer'), asyncRoute(async (req, res) => {
   await ensureWeeklyMeetings();
   const [loans] = await db.pool.execute(
-    `SELECT l.*, m.full_name, COALESCE((SELECT SUM(lr.amount) FROM loan_repayments lr
+    `SELECT l.*, m.full_name, ma.account_label, ma.subgroup_code,
+       COALESCE((SELECT SUM(lr.amount) FROM loan_repayments lr
        JOIN transactions t ON t.id = lr.transaction_id
        WHERE lr.loan_id = l.id AND t.is_voided = FALSE), 0) AS repaid
      FROM loans l JOIN members m ON m.id = l.member_id
+     JOIN member_accounts ma ON ma.id = l.account_id
      ORDER BY FIELD(l.status, 'pending', 'approved', 'active', 'rejected', 'repaid'), l.application_date DESC`
   );
-  const [members] = await db.pool.execute("SELECT id, full_name FROM members WHERE status = 'active' ORDER BY full_name");
+  const [members] = await db.pool.execute(
+    `SELECT ma.id AS account_id, ma.account_label, m.full_name
+     FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+     WHERE m.status = 'active' AND m.registration_fee_paid >= m.registration_fee_due
+     ORDER BY m.full_name, ma.subgroup_code, ma.account_number`
+  );
   const [meetings] = await db.pool.execute(
     'SELECT id, title, meeting_date FROM meetings WHERE meeting_date >= DATE_SUB(CURRENT_DATE, INTERVAL 30 DAY) ORDER BY meeting_date DESC LIMIT 20'
   );
@@ -2715,7 +3571,10 @@ app.get('/finance/loans', allowRoles('chairperson', 'treasurer'), asyncRoute(asy
 
 app.get('/finance/loans/:id/edit', allowRoles('chairperson', 'treasurer'), asyncRoute(async (req, res) => {
   const [loans] = await db.pool.execute(
-    `SELECT l.* FROM loans l
+    `SELECT l.*, m.registration_fee_paid, m.registration_fee_due,
+       ma.subgroup_code, ma.account_label FROM loans l
+     JOIN members m ON m.id = l.member_id
+     JOIN member_accounts ma ON ma.id = l.account_id
      WHERE l.id = ? AND l.status IN ('pending', 'approved') AND l.disbursed_at IS NULL`,
     [req.params.id]
   );
@@ -2725,10 +3584,25 @@ app.get('/finance/loans/:id/edit', allowRoles('chairperson', 'treasurer'), async
       message: 'Only pending or approved loans that have not been disbursed can be changed.'
     });
   }
+  if (!registrationFeeStatus(loans[0].registration_fee_paid, loans[0].registration_fee_due).complete) {
+    return res.status(409).render('error', {
+      title: 'Loan cannot be edited',
+      message: 'Complete the member’s registration fee before changing this loan.'
+    });
+  }
+  if (!subgroupCodes.includes(loans[0].subgroup_code)) {
+    return res.status(409).render('error', {
+      title: 'Loan cannot be edited',
+      message: 'Assign the member to a subgroup before changing this loan.'
+    });
+  }
   const [members] = await db.pool.execute(
-    `SELECT id, full_name, status FROM members
-     WHERE status = 'active' OR id = ? ORDER BY full_name`,
-    [loans[0].member_id]
+    `SELECT ma.id AS account_id, ma.account_label, m.full_name, m.status
+     FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+     WHERE ((m.status = 'active' AND m.registration_fee_paid >= m.registration_fee_due)
+       OR ma.id = ?)
+     ORDER BY m.full_name, ma.subgroup_code, ma.account_number`,
+    [loans[0].account_id]
   );
   res.render('finance/loan-form', {
     title: 'Update loan', loan: loans[0], members,
@@ -2739,31 +3613,60 @@ app.get('/finance/loans/:id/edit', allowRoles('chairperson', 'treasurer'), async
 }));
 
 app.post('/finance/loans/:id/edit', allowRoles('chairperson', 'treasurer'), asyncRoute(async (req, res) => {
-  const memberId = positiveId(req.body.member_id, 'Member');
+  const accountId = positiveId(req.body.account_id, 'Member account');
   const amount = nonZeroMoney(req.body.amount, 'Loan amount');
   const purpose = requiredText(req.body.purpose, 'Loan purpose', 500);
   const termMonths = positiveInteger(req.body.term_months, 'Loan term');
   let wasApproved = false;
   await transaction(async (connection) => {
     const [loans] = await connection.execute(
-      `SELECT id, member_id, status FROM loans
-       WHERE id = ? AND status IN ('pending', 'approved') AND disbursed_at IS NULL FOR UPDATE`,
+      `SELECT l.id, l.member_id, l.account_id, l.status, m.registration_fee_paid, m.registration_fee_due
+       FROM loans l JOIN members m ON m.id = l.member_id
+       WHERE l.id = ? AND l.status IN ('pending', 'approved') AND l.disbursed_at IS NULL FOR UPDATE`,
       [req.params.id]
     );
     const loan = loans[0];
     if (!loan) throw new Error('Only pending or approved loans that have not been disbursed can be changed.');
+    if (!registrationFeeStatus(loan.registration_fee_paid, loan.registration_fee_due).complete) {
+      throw new Error('Complete the member’s registration fee before changing this loan.');
+    }
     const [members] = await connection.execute(
-      `SELECT id FROM members
-       WHERE id = ? AND (status = 'active' OR id = ?) FOR UPDATE`,
-      [memberId, loan.member_id]
+      `SELECT m.id AS member_id, m.registration_fee_paid, m.registration_fee_due
+       FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+       WHERE ma.id = ?
+         AND ((m.status = 'active' AND m.registration_fee_paid >= m.registration_fee_due)
+           OR ma.id = ?)
+       FOR UPDATE`,
+      [accountId, loan.account_id]
     );
     if (!members.length) throw new Error('Choose an active member.');
+    if (!registrationFeeStatus(
+      members[0].registration_fee_paid,
+      members[0].registration_fee_due
+    ).complete) {
+      throw new Error('Complete the member’s registration fee before assigning them to a loan.');
+    }
+    const [[activeLoan]] = await connection.execute(
+      `SELECT id FROM loans
+       WHERE member_id = ? AND id <> ? AND status = 'active' AND balance > 0
+       LIMIT 1 FOR UPDATE`,
+      [members[0].member_id, req.params.id]
+    );
+    if (activeLoan) throw new Error('This member must clear their existing loan before receiving another loan.');
+    const [[savings]] = await connection.execute(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM transactions
+       WHERE account_id = ? AND transaction_type = 'savings' AND is_voided = FALSE`,
+      [accountId]
+    );
+    if (!loanAmountWithinSavingsLimit(amount, savings.total)) {
+      throw new Error(`The requested loan exceeds this account’s maximum of KES ${formattedMaximumLoan(savings.total)} (three times its savings).`);
+    }
     wasApproved = loan.status === 'approved';
     await connection.execute(
-      `UPDATE loans SET member_id = ?, amount = ?, term_months = ?, purpose = ?,
+      `UPDATE loans SET member_id = ?, account_id = ?, amount = ?, term_months = ?, purpose = ?,
        status = 'pending', approval_date = NULL, approved_by = NULL
        WHERE id = ?`,
-      [memberId, amount, termMonths, purpose, req.params.id]
+      [members[0].member_id, accountId, amount, termMonths, purpose, req.params.id]
     );
   });
   redirectNotice(
@@ -2774,20 +3677,45 @@ app.post('/finance/loans/:id/edit', allowRoles('chairperson', 'treasurer'), asyn
 }));
 
 app.post('/finance/loans', allowRoles('chairperson', 'treasurer'), asyncRoute(async (req, res) => {
-  const memberId = positiveId(req.body.member_id, 'Member');
+  const accountId = positiveId(req.body.account_id, 'Member account');
   const amount = nonZeroMoney(req.body.amount);
   const purpose = requiredText(req.body.purpose, 'Loan purpose', 500);
   const interestRate = Number(await setting('interest_rate', '12.0000'));
   const termMonths = positiveInteger(req.body.term_months || await setting('default_loan_term_months', '12'), 'Loan term');
   await transaction(async (connection) => {
     const [members] = await connection.execute(
-      "SELECT id FROM members WHERE id = ? AND status = 'active' FOR UPDATE",
-      [memberId]
+      `SELECT m.id AS member_id, m.registration_fee_paid, m.registration_fee_due
+       FROM member_accounts ma JOIN members m ON m.id = ma.member_id
+       WHERE ma.id = ? AND m.status = 'active' FOR UPDATE`,
+      [accountId]
     );
     if (!members.length) throw new Error('Choose an active member.');
+    if (!registrationFeeStatus(
+      members[0].registration_fee_paid,
+      members[0].registration_fee_due
+    ).complete) {
+      throw new Error('Complete the member’s registration fee before applying for a loan.');
+    }
+    const memberId = members[0].member_id;
+    await connection.execute('SELECT id FROM members WHERE id = ? FOR UPDATE', [memberId]);
+    const [[activeLoan]] = await connection.execute(
+      `SELECT id FROM loans WHERE member_id = ? AND status = 'active' AND balance > 0
+       LIMIT 1 FOR UPDATE`,
+      [memberId]
+    );
+    if (activeLoan) throw new Error('This member must clear their existing loan before applying for another loan.');
+    const [[savings]] = await connection.execute(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM transactions
+       WHERE account_id = ? AND transaction_type = 'savings' AND is_voided = FALSE`,
+      [accountId]
+    );
+    const maxLoanCents = maximumLoanCents(savings.total);
+    if (!loanAmountWithinSavingsLimit(amount, savings.total)) {
+      throw new Error(`The requested loan exceeds this account’s maximum of KES ${fromCents(maxLoanCents)} (three times its savings).`);
+    }
     await connection.execute(
-      'INSERT INTO loans (member_id, amount, interest_rate, term_months, application_date, purpose) VALUES (?, ?, ?, ?, CURRENT_DATE, ?)',
-      [memberId, amount, interestRate, termMonths, purpose]
+      'INSERT INTO loans (member_id, account_id, amount, interest_rate, term_months, application_date, purpose) VALUES (?, ?, ?, ?, ?, CURRENT_DATE, ?)',
+      [memberId, accountId, amount, interestRate, termMonths, purpose]
     );
   });
   redirectNotice(res, '/finance/loans', 'Loan application recorded for review.');
@@ -2796,8 +3724,12 @@ app.post('/finance/loans', allowRoles('chairperson', 'treasurer'), asyncRoute(as
 app.post('/finance/loans/:id/review', allowRoles('chairperson', 'treasurer'), asyncRoute(async (req, res) => {
   if (!['approved', 'rejected'].includes(req.body.decision)) throw new Error('Choose approve or reject.');
   const [result] = await db.pool.execute(
-    `UPDATE loans SET status = ?, approval_date = CURRENT_DATE, approved_by = ?
-     WHERE id = ? AND status = 'pending'`,
+    `UPDATE loans l JOIN members m ON m.id = l.member_id
+     JOIN member_accounts ma ON ma.id = l.account_id
+     SET l.status = ?, l.approval_date = CURRENT_DATE, l.approved_by = ?
+     WHERE l.id = ? AND l.status = 'pending'
+       AND m.registration_fee_paid >= m.registration_fee_due
+       AND ma.subgroup_code IS NOT NULL`,
     [req.body.decision, req.session.user.id, req.params.id]
   );
   if (!result.affectedRows) throw new Error('Only pending loan applications can be reviewed.');
@@ -2856,13 +3788,25 @@ app.post('/finance/loans/:id/disburse',
 app.post('/finance/loans/:id/repayments', allowRoles('chairperson', 'treasurer'), asyncRoute(async (req, res) => {
   const amount = nonZeroMoney(req.body.amount, 'Repayment');
   await transaction(async (connection) => {
-    const [loans] = await connection.execute('SELECT * FROM loans WHERE id = ? FOR UPDATE', [req.params.id]);
+    const [loans] = await connection.execute(
+      `SELECT l.*, m.registration_fee_paid, m.registration_fee_due, ma.subgroup_code
+       FROM loans l JOIN members m ON m.id = l.member_id
+       JOIN member_accounts ma ON ma.id = l.account_id
+       WHERE l.id = ? FOR UPDATE`,
+      [req.params.id]
+    );
     const loan = loans[0];
     if (!loan || loan.status !== 'active') throw new Error('Repayments can only be recorded for active loans.');
+    if (!registrationFeeStatus(loan.registration_fee_paid, loan.registration_fee_due).complete) {
+      throw new Error('Complete the member’s registration fee before recording loan repayments.');
+    }
+    if (!subgroupCodes.includes(loan.subgroup_code)) {
+      throw new Error('Assign the member to a subgroup before recording loan repayments.');
+    }
     if (Number(amount) > Number(loan.balance)) throw new Error('Repayment cannot exceed the outstanding balance.');
     const [ledger] = await connection.execute(
-      'INSERT INTO transactions (transaction_type, amount, transaction_date, description, related_id, created_by) VALUES (?, ?, NOW(), ?, ?, ?)',
-      ['loan_repayment', amount, `Loan repayment — ${loan.id}`, loan.id, req.session.user.id]
+      'INSERT INTO transactions (transaction_type, amount, transaction_date, description, related_id, account_id, created_by) VALUES (?, ?, NOW(), ?, ?, ?, ?)',
+      ['loan_repayment', amount, `Loan repayment — ${loan.id}`, loan.id, loan.account_id, req.session.user.id]
     );
     await connection.execute(
       'INSERT INTO loan_repayments (loan_id, amount, repayment_date, transaction_id) VALUES (?, ?, NOW(), ?)',

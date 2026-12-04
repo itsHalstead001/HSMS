@@ -3,10 +3,20 @@
   <div><span class="eyebrow">Member profile</span><h1><%= member.full_name %></h1><p>With the group since <%= new Date(member.join_date).toLocaleDateString('en', { day: 'numeric', month: 'long', year: 'numeric' }) %></p></div>
   <div class="heading-actions"><% if (['chairperson','secretary'].includes(user.role)) { %><a class="button button-secondary" href="/members/<%= member.id %>/edit">Edit details</a><% } %><% if (user.role === 'subgroup_chairperson') { %><a class="button button-primary" href="/subgroup/cashbook">Update subgroup financial records</a><a class="button button-secondary" href="/subgroup/loans">Process subgroup loans</a><% } %><a class="button button-secondary" href="/members">← All members</a></div>
 </section>
+<section class="panel">
+  <div class="panel-heading"><div><span class="eyebrow">Membership</span><h2>Subgroup accounts</h2></div><span class="muted"><%= accounts.length %> account(s)</span></div>
+  <% if (accounts.length) { %>
+    <div class="mini-list"><% accounts.forEach((account) => { %><div class="mini-row"><span><strong>Subgroup <%= account.subgroup_code %> · Account <%= account.account_label %></strong><small><%= account.subgroup_name %></small></span><span class="status-badge status-active">Active</span></div><% }) %></div>
+  <% } else { %><p class="quiet-empty">No subgroup accounts assigned.</p><% } %>
+  <% if (canManageAccounts && member.registration_fee_complete) { %>
+    <form class="inline-repayment" action="/members/<%= member.id %>/accounts" method="post"><input type="hidden" name="_csrf" value="<%= csrfToken %>"><label class="sr-only" for="new-account-subgroup">New account subgroup</label><select id="new-account-subgroup" name="subgroup_code" required><option value="">Add an account in subgroup…</option><% subgroups.forEach((subgroup) => { %><option value="<%= subgroup.code %>"><%= subgroup.name %></option><% }) %></select><button class="button button-secondary button-small" type="submit">Add account</button></form>
+  <% } %>
+</section>
+<% if (!member.registration_fee_complete) { %><div class="notice notice-error" role="status">Registration fee incomplete. This member remains unassigned and cannot receive other financial entries until the balance is paid.</div><% } %>
 <div class="profile-grid">
   <section class="panel">
     <div class="panel-heading"><div><span class="eyebrow">About</span><h2>Contact & membership</h2></div><span class="status-badge <%= member.status === 'active' ? 'status-active' : 'status-inactive' %>"><%= member.status %></span></div>
-    <dl class="detail-list"><div><dt>Phone</dt><dd><%= member.phone || 'Not provided' %></dd></div><div><dt>Email</dt><dd><%= member.email || 'Not provided' %></dd></div><div><dt>Address</dt><dd><%= member.address || 'Not provided' %></dd></div><div><dt>Subgroup</dt><dd><%= member.subgroup_name || 'Not assigned' %></dd></div><div><dt>Joined</dt><dd><%= new Date(member.join_date).toLocaleDateString('en', { day: 'numeric', month: 'long', year: 'numeric' }) %></dd></div><% if (canViewFinancialData) { %><div><dt>Registration fee recorded</dt><dd class="money"><%= currency || 'KES' %> <%= Number(member.registration_fee_paid).toLocaleString('en', { minimumFractionDigits: 2 }) %></dd></div><% } %></dl>
+    <dl class="detail-list"><div><dt>Phone</dt><dd><%= member.phone || 'Not provided' %></dd></div><div><dt>Email</dt><dd><%= member.email || 'Not provided' %></dd></div><div><dt>Address</dt><dd><%= member.address || 'Not provided' %></dd></div><div><dt>Subgroup</dt><dd><%= member.subgroup_name || 'Not assigned' %></dd></div><div><dt>Joined</dt><dd><%= new Date(member.join_date).toLocaleDateString('en', { day: 'numeric', month: 'long', year: 'numeric' }) %></dd></div><% if (canViewFinancialData) { %><div><dt>Registration fee</dt><dd class="money"><%= currency || 'KES' %> <%= Number(member.registration_fee_paid).toLocaleString('en', { minimumFractionDigits: 2 }) %> paid of <%= Number(member.registration_fee_due).toLocaleString('en', { minimumFractionDigits: 2 }) %></dd></div><% } %></dl>
   </section>
   <% if (canViewFinancialData) { %>
   <section class="panel">
@@ -15,9 +25,18 @@
   </section>
   <section class="panel panel-span">
     <div class="panel-heading"><div><span class="eyebrow">Borrowing history</span><h2>Loans</h2></div></div>
-    <% if (loans.length) { %><div class="table-wrap"><table><thead><tr><th>Applied</th><th>Principal</th><th>Rate</th><th>Balance</th><th>Status</th></tr></thead><tbody><% loans.forEach((loan) => { %><tr><td><%= new Date(loan.application_date).toLocaleDateString() %></td><td class="money"><%= currency || 'KES' %> <%= Number(loan.amount).toLocaleString('en', { minimumFractionDigits: 2 }) %></td><td><%= Number(loan.interest_rate).toFixed(2) %>% p.a.</td><td class="money"><%= currency || 'KES' %> <%= Number(loan.balance).toLocaleString('en', { minimumFractionDigits: 2 }) %></td><td><span class="status-badge status-<%= loan.status %>"><%= loan.status %></span></td></tr><% }) %></tbody></table></div><% } else { %><p class="quiet-empty">No loan applications on record.</p><% } %>
+    <% if (loans.length) { %><div class="table-wrap"><table><thead><tr><th>Account</th><th>Applied</th><th>Principal</th><th>Rate</th><th>Balance</th><th>Status</th></tr></thead><tbody><% loans.forEach((loan) => { %><tr><td>Subgroup <%= loan.subgroup_code %> · <%= loan.account_label %></td><td><%= new Date(loan.application_date).toLocaleDateString() %></td><td class="money"><%= currency || 'KES' %> <%= Number(loan.amount).toLocaleString('en', { minimumFractionDigits: 2 }) %></td><td><%= Number(loan.interest_rate).toFixed(2) %>% p.a.</td><td class="money"><%= currency || 'KES' %> <%= Number(loan.balance).toLocaleString('en', { minimumFractionDigits: 2 }) %></td><td><span class="status-badge status-<%= loan.status %>"><%= loan.status %></span></td></tr><% }) %></tbody></table></div><% } else { %><p class="quiet-empty">No loan applications on record.</p><% } %>
   </section>
   <% } %>
 </div>
+<% if (canCollectRegistrationFee && !member.registration_fee_complete) { %>
+  <form class="panel form-panel narrow-panel" action="/members/<%= member.id %>/registration-fee" method="post">
+    <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+    <span class="eyebrow">Registration payment</span><h2>Record remaining fee</h2>
+    <p class="muted small-copy">Remaining balance: <strong><%= currency || 'KES' %> <%= (Number(member.registration_fee_due) - Number(member.registration_fee_paid)).toLocaleString('en', { minimumFractionDigits: 2 }) %></strong></p>
+    <div class="form-field"><label for="registration-fee-payment">Payment amount (<%= currency || 'KES' %>) <span class="required">*</span></label><input id="registration-fee-payment" name="amount" type="number" min="0.01" max="<%= (Number(member.registration_fee_due) - Number(member.registration_fee_paid)).toFixed(2) %>" step="0.01" required></div>
+    <button class="button button-primary" type="submit">Record fee payment</button>
+  </form>
+<% } %>
 <% if (user.role === 'chairperson') { %><form class="danger-zone" action="/members/<%= member.id %>/delete" method="post" data-confirm="Permanently delete this member? Members with financial or attendance records cannot be deleted."><input type="hidden" name="_csrf" value="<%= csrfToken %>"><span><strong>Remove member record</strong><small>This is only possible if no financial or attendance records are linked.</small></span><button class="button button-danger" type="submit">Delete member</button></form><% } %>
 <%- include('../partials/footer') %>

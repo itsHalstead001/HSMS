@@ -31,7 +31,10 @@ async function main() {
       deleted[table] = result.affectedRows;
     }
     const [memberResult] = await connection.execute(
-      'UPDATE members SET registration_fee_paid = 0.00 WHERE registration_fee_paid <> 0.00'
+      `UPDATE members SET registration_fee_paid = 0.00,
+       subgroup_code = IF(registration_fee_due > 0, NULL, subgroup_code)
+       WHERE registration_fee_paid <> 0.00
+          OR (registration_fee_due > 0 AND subgroup_code IS NOT NULL)`
     );
     deleted.members_registration_fee_reset = memberResult.affectedRows;
     await connection.execute(

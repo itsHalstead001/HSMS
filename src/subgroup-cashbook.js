@@ -22,7 +22,8 @@ function createSubgroupCashbookSummaries(meetings, submissions, initialBalance =
       social: 0,
       savings: 0,
       loan_return: 0,
-      loan_disbursement: 0
+      loan_disbursement: 0,
+      expense: 0
     };
     const subgroupRows = new Map(rows.map((row) => [row.subgroup_code, row]));
     for (const row of rows) {
@@ -31,6 +32,7 @@ function createSubgroupCashbookSummaries(meetings, submissions, initialBalance =
       totalsInCents.savings += toCents(row.savings);
       totalsInCents.loan_return += toCents(row.loan_return);
       totalsInCents.loan_disbursement += toCents(row.loan_taken);
+      totalsInCents.expense += toCents(row.expenses);
     }
     const totals = Object.fromEntries(
       Object.entries(totalsInCents).map(([key, value]) => [key, fromCents(value)])
@@ -52,6 +54,7 @@ function createSubgroupCashbookSummaries(meetings, submissions, initialBalance =
           savings: row ? row.savings : '0.00',
           loan_return: row ? row.loan_return : '0.00',
           loan_taken: row ? row.loan_taken : '0.00',
+          expenses: row ? row.expenses : '0.00',
           updated_at: row ? row.updated_at : null
         };
       })

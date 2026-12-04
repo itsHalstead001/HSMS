@@ -1,0 +1,105 @@
+<%- include('../partials/header') %>
+
+<section class="page-heading">
+  <div>
+    <span class="eyebrow"><%= subgroupCode ? `Subgroup ${subgroupCode}` : 'Group audit' %></span>
+    <h1>Subgroup expenses</h1>
+    <p>Receipts are processed on this server and require approval from both the Chairperson and Financial Secretary before they enter the cashbook.</p>
+  </div>
+</section>
+
+<% if (canSubmit) { %>
+  <form class="panel form-panel" action="/subgroup/expenses" method="post" enctype="multipart/form-data">
+    <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+    <span class="eyebrow">Subgroup meeting record</span>
+    <h2>Upload a receipt</h2>
+    <div class="form-field">
+      <label for="meeting_id">Meeting <span class="required">*</span></label>
+      <select id="meeting_id" name="meeting_id" required>
+        <option value="">Choose a meeting</option>
+        <% meetings.forEach((meeting) => { %>
+          <option value="<%= meeting.id %>"><%= new Date(meeting.meeting_date).toLocaleDateString('en', { dateStyle: 'medium' }) %> · <%= meeting.title %></option>
+        <% }) %>
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="amount">Expense amount (KES) <span class="required">*</span></label>
+      <input id="amount" name="amount" type="number" min="0.01" max="9999999999" step="0.01" required>
+    </div>
+    <div class="form-field">
+      <label for="description">Expense description <span class="required">*</span></label>
+      <input id="description" name="description" maxlength="500" required>
+    </div>
+    <div class="form-field">
+      <label for="receipt">Receipt image (JPG or PNG) <span class="required">*</span></label>
+      <input id="receipt" name="receipt" type="file" accept="image/jpeg,image/png" required>
+      <small>Maximum file size: <%= Math.round(maxUploadBytes / 1024 / 1024) %> MB. OCR runs locally on the application server.</small>
+    </div>
+    <button class="button button-primary" type="submit">Upload and extract receipt text</button>
+  </form>
+<% } %>
+
+<section class="panel">
+  <div class="panel-heading">
+    <div><span class="eyebrow">Receipt register</span><h2>Submitted expenses</h2></div>
+    <span class="muted"><%= expenses.length %> records</span>
+  </div>
+  <% if (expenses.length) { %>
+    <div class="loan-list">
+      <% expenses.forEach((expense) => { %>
+        <article class="loan-card">
+          <div class="loan-card-head">
+            <div>
+              <strong>Subgroup <%= expense.subgroup_code %> · KES <%= Number(expense.amount).toLocaleString('en', { minimumFractionDigits: 2 }) %></strong>
+              <small><%= expense.meeting_title %> · uploaded by <%= expense.submitter_name || 'former official' %></small>
+            </div>
+            <span class="status-badge status-<%= expense.status === 'approved' ? 'active' : expense.status === 'pending' ? 'pending' : 'inactive' %>"><%= expense.status %></span>
+          </div>
+          <p class="loan-purpose"><%= expense.description %></p>
+          <p><a class="text-link" href="/subgroup/expenses/<%= expense.id %>/receipt">Download receipt: <%= expense.original_name %></a></p>
+          <p class="muted small-copy">
+            Chairperson: <%= expense.chairperson_name || 'Awaiting approval' %> ·
+            Financial Secretary: <%= expense.financial_secretary_name || 'Awaiting approval' %>
+          </p>
+          <% if (expense.status === 'pending' && canApprove &&
+              ((user.role === 'chairperson' && !expense.chairperson_approved_by) ||
+               (user.role === 'financial_secretary' && !expense.financial_secretary_approved_by))) { %>
+            <form action="/subgroup/expenses/<%= expense.id %>/approve" method="post" class="form-stack">
+              <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+              <div class="form-field">
+                <label for="expense-amount-<%= expense.id %>">Verified amount (KES)</label>
+                <input id="expense-amount-<%= expense.id %>" name="amount" type="number" min="0.01" max="9999999999" step="0.01" value="<%= Number(expense.amount).toFixed(2) %>" required>
+              </div>
+              <div class="form-field">
+                <label for="expense-description-<%= expense.id %>">Verified description</label>
+                <input id="expense-description-<%= expense.id %>" name="description" maxlength="500" value="<%= expense.description %>" required>
+              </div>
+              <div class="form-field">
+                <label for="expense-text-<%= expense.id %>">Review and correct extracted receipt text</label>
+                <textarea id="expense-text-<%= expense.id %>" name="extracted_text" rows="6" maxlength="10000" required><%= expense.extracted_text %></textarea>
+              </div>
+              <button class="button button-primary" type="submit">Verify and approve</button>
+            </form>
+          <% } %>
+          <% if (expense.status === 'approved') { %>
+            <p class="muted small-copy">Member SMS: <%= expense.sms_status %><%= expense.sms_error ? ` · ${expense.sms_error}` : '' %></p>
+            <% if (canApprove && expense.sms_status === 'failed') { %>
+              <form action="/subgroup/expenses/<%= expense.id %>/retry-sms" method="post">
+                <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                <button class="button button-secondary button-small" type="submit">Retry member SMS</button>
+              </form>
+            <% } %>
+          <% } %>
+          <details>
+            <summary>Extracted receipt text</summary>
+            <pre class="receipt-text"><%= expense.extracted_text %></pre>
+          </details>
+        </article>
+      <% }) %>
+    </div>
+  <% } else { %>
+    <p class="quiet-empty">No subgroup expenses have been submitted.</p>
+  <% } %>
+</section>
+
+<%- include('../partials/footer') %>

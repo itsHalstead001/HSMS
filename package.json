@@ -8,7 +8,10 @@
     "dev": "nodemon app.js",
     "create-admin": "node scripts/create-admin.js",
     "migrate-meeting-finance": "node scripts/migrate-meeting-finance.js",
+    "migrate-meeting-management": "node scripts/migrate-meeting-management.js",
     "migrate-attendance-fines": "node scripts/migrate-attendance-fines.js",
+    "migrate-registration-fees": "node scripts/migrate-registration-fees.js",
+    "migrate-member-accounts-expenses": "node scripts/migrate-member-accounts-expenses.js",
     "reset-financial-test-data": "node scripts/reset-financial-test-data.js",
     "test": "node --test"
   },

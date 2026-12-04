@@ -19,13 +19,14 @@ test('weekly meeting dates advance by seven days and default to 10:00', () => {
   assert.equal(meetingDateTime('2027-01-07'), '2027-01-07T10:00');
 });
 
-test('cashbook carries forward opening cash and subtracts loan disbursements', () => {
+test('cashbook subtracts expenses and loan disbursements from carry-forward cash', () => {
   const summary = calculateCashSummary('25.50', {
     fine: '5.25',
     social: '10.00',
     savings: '100.00',
     loan_return: '20.00',
-    loan_disbursement: '80.75'
+    loan_disbursement: '80.75',
+    expense: '15.00'
   });
   assert.deepEqual(summary, {
     fine: '5.25',
@@ -34,9 +35,10 @@ test('cashbook carries forward opening cash and subtracts loan disbursements', (
     loan_return: '20.00',
     opening_balance: '25.50',
     current_collections: '135.25',
-    cash_available: '160.75',
+    cash_available: '145.75',
     loans_disbursed: '80.75',
-    closing_balance: '80.00'
+    expenses: '15.00',
+    closing_balance: '65.00'
   });
   assert.deepEqual(cashCategories, ['fine', 'social', 'savings', 'loan_return']);
 });

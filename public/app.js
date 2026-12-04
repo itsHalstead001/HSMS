@@ -35,8 +35,41 @@
     });
   }
 
-  const toggle = document.querySelector('.menu-toggle');
   const sidebar = document.querySelector('.sidebar');
+  const shell = document.querySelector('.app-shell');
+  const collapseToggle = document.querySelector('.sidebar-collapse-toggle');
+
+  if (shell && collapseToggle) {
+    let collapsed = true;
+    try {
+      const savedState = sessionStorage.getItem('hsms-sidebar-collapsed');
+      if (savedState !== null) collapsed = savedState === 'true';
+    } catch {
+      // The sidebar remains usable for this page when persistent storage is unavailable.
+    }
+
+    const applySidebarState = (isCollapsed) => {
+      shell.classList.toggle('sidebar-collapsed', isCollapsed);
+      collapseToggle.setAttribute('aria-expanded', String(!isCollapsed));
+      const label = isCollapsed ? 'Expand sidebar' : 'Collapse sidebar';
+      collapseToggle.setAttribute('aria-label', label);
+      collapseToggle.setAttribute('title', label);
+      collapseToggle.querySelector('.sidebar-toggle-icon').textContent = isCollapsed ? '»' : '«';
+    };
+
+    applySidebarState(collapsed);
+    collapseToggle.addEventListener('click', () => {
+      collapsed = !shell.classList.contains('sidebar-collapsed');
+      applySidebarState(collapsed);
+      try {
+        sessionStorage.setItem('hsms-sidebar-collapsed', String(collapsed));
+      } catch {
+        // The current page still responds when persistent storage is unavailable.
+      }
+    });
+  }
+
+  const toggle = document.querySelector('.menu-toggle');
 
   if (toggle && sidebar) {
     toggle.addEventListener('click', () => {
@@ -70,6 +103,23 @@
       button.setAttribute('aria-pressed', String(showing));
     });
   });
+
+  const registrationFeeInput = document.querySelector('[data-registration-fee-input]');
+  const memberSubgroupSelect = document.querySelector('[data-registration-fee-subgroup-select]');
+  const subgroupAssignmentMessage = document.querySelector('[data-subgroup-assignment-message]');
+  if (registrationFeeInput && memberSubgroupSelect) {
+    const requiredFeeCents = Math.round(Number(registrationFeeInput.dataset.requiredRegistrationFee) * 100);
+    const updateSubgroupAvailability = () => {
+      const paidCents = Math.round(Number(registrationFeeInput.value) * 100);
+      const feeComplete = Number.isFinite(paidCents) && paidCents >= requiredFeeCents;
+      memberSubgroupSelect.disabled = !feeComplete;
+      memberSubgroupSelect.required = feeComplete;
+      if (!feeComplete) memberSubgroupSelect.value = '';
+      if (subgroupAssignmentMessage) subgroupAssignmentMessage.hidden = feeComplete;
+    };
+    registrationFeeInput.addEventListener('input', updateSubgroupAvailability);
+    updateSubgroupAvailability();
+  }
 
   const passwordInput = document.querySelector('[data-password-strength]');
   const strengthMeter = document.querySelector('[data-strength-meter]');

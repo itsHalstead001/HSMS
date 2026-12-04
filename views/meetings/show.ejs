@@ -7,7 +7,16 @@
     <h1><%= meeting.title %></h1>
     <p><%= new Date(meeting.meeting_date).toLocaleString('en', { dateStyle: 'full', timeStyle: 'short' }) %></p>
   </div>
-  <a class="button button-secondary" href="/meetings">← All meetings</a>
+  <div class="heading-actions">
+    <a class="button button-secondary" href="/meetings">← All meetings</a>
+    <% if (user.role === 'chairperson') { %>
+      <a class="button button-primary" href="/meetings/<%= meeting.id %>/edit">Reschedule / edit</a>
+      <form action="/meetings/<%= meeting.id %>/delete" method="post" data-confirm="Delete this meeting? Meetings with attendance, minutes, subgroup records or financial activity cannot be deleted.">
+        <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+        <button class="button button-danger" type="submit">Delete meeting</button>
+      </form>
+    <% } %>
+  </div>
 </section>
 
 <% if (meeting.description) { %>
@@ -36,15 +45,15 @@
         <div class="attendance-list">
           <% members.forEach((member) => { %>
             <div class="attendance-row">
-              <strong><%= member.full_name %></strong>
+              <strong><%= member.full_name %> · Subgroup <%= member.subgroup_code %>, account <%= member.account_label %></strong>
 
-              <label class="sr-only" for="att-<%= member.id %>">
-                Attendance for <%= member.full_name %>
+              <label class="sr-only" for="att-<%= member.account_id %>">
+                Attendance for <%= member.full_name %>, subgroup <%= member.subgroup_code %>, account <%= member.account_label %>
               </label>
 
               <select
-                id="att-<%= member.id %>"
-                name="attendance[member_<%= member.id %>]"
+                id="att-<%= member.account_id %>"
+                name="attendance[member_<%= member.account_id %>]"
                 required
               >
                 <% ['present', 'absent', 'excused'].forEach((status) => { %>

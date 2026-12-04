@@ -25,9 +25,12 @@ A server-rendered, role-based application for managing a Self-Help Group’s mem
    mysql -u root -p < database.sql
    npm run migrate-meeting-finance
    npm run migrate-attendance-fines
+   npm run migrate-meeting-management
+   npm run migrate-registration-fees
+   npm run migrate-member-accounts-expenses
    ```
 
-   The migrations add meeting-linked payment categories, four subgroups, member-level subgroup records and aggregate cashbooks, and attendance-fine tracking to existing databases. Grant the application database user permission to alter the `hsms` schema when running the migrations. Existing members remain unassigned until the Membership Secretary or Chairperson edits their profiles.
+   The migrations add meeting-linked payment categories, four subgroups, member-level subgroup records and aggregate cashbooks, attendance-fine tracking, canceled weekly-meeting occurrence tracking, registration-fee eligibility, account-level membership and finances, and subgroup expense approvals to existing databases. Grant the application database user permission to alter the `hsms` schema when running the migrations. Existing members retain their current subgroup assignment as account 1; new members cannot be assigned until the configured registration fee is paid in full.
 4. Create or update the chairperson account. Set `CHAIRPERSON_USERNAME`, `CHAIRPERSON_FULL_NAME`, and `CHAIRPERSON_PASSWORD` in the private `.env` (the `.env.example` file documents these fields), then run:
 
    ```sh
@@ -52,21 +55,24 @@ For development, `npm run dev` starts the server with nodemon.
 - **Financial Secretary:** receives group-level totals for fines, socials, savings, loan returns and loans taken. Member-level financial records, loans and the transaction ledger are not available to this role.
 - **Treasurer:** loan applications and review, member-level cashbooks, disbursements, repayments, expenses and reports.
 - **Subgroup Chairperson:** views and updates member profiles and meeting financial records for their assigned subgroup only, processes subgroup loan applications, corrects or clears erroneous entries with an audit history, and explicitly submits calculated subgroup totals to the Financial Secretary.
-- **Subgroup Secretary:** views the member directory for their assigned subgroup, records subgroup attendance and meeting notes, and cannot access member finances.
+- **Subgroup Secretary:** views the member directory for their assigned subgroup, records subgroup attendance and meeting notes, and uploads meeting expense receipt images for review; cannot access member finances.
 
-The Chairperson creates subgroup officer accounts and assigns each to subgroup A–D. Each subgroup can have at most one active Subgroup Chairperson. The Membership Secretary assigns every new member to a subgroup and can update existing assignments. Every page and write action is protected on the server by role middleware and subgroup-scoped database conditions. All state-changing forms include a session-bound CSRF token. Sessions are stored in MySQL through the application's shared connection pool rather than process memory.
+The Chairperson creates subgroup officer accounts and assigns each to subgroup A–D. Each subgroup can have at most one active Subgroup Chairperson. The Membership Secretary assigns new members to subgroups only after their full registration fee is paid, and can update existing assignments. Partial fee payments are ledgered; the Chairperson, Treasurer, or Secretary can record later payments. Members with a balance cannot be assigned to a subgroup, receive a loan, or have other member-level financial entries recorded. Every page and write action is protected on the server by role middleware and subgroup-scoped database conditions. All state-changing forms include a session-bound CSRF token. Sessions are stored in MySQL through the application's shared connection pool rather than process memory.
 
 ## Thursday meetings and cashbooks
 
 The system automatically creates the next eight weekly Thursday meetings (10:00 by default) without duplicating an existing meeting on the same date. The meeting form defaults to the next Thursday; officers can change the date and time for a special meeting.
 
-At each meeting, Subgroup Secretaries record attendance and meeting notes for their assigned members. Attendance selections are stored against each member and meeting. Members marked present or excused can have their fine, social, savings and loan-return records updated; members marked absent are locked from other meeting transactions and assessed a KES 200 unpaid absence fine. The subgroup chairperson marks an outstanding fine paid from a cashbook meeting; the receipt is recorded as fine income in that payment week, not the week of the absence. Correcting an unpaid absence to present or excused voids the outstanding fine. Subgroup Chairpersons submit the week's totals; edits and clears remain in the revision/ledger audit history and flag submitted totals for resubmission. Loan amounts taken are calculated from actual subgroup loan disbursements. The Financial Secretary sees only submitted group-level totals. Both roles can download PDF reports: subgroup chairpersons receive member-level details for their own subgroup, while the Financial Secretary receives only subgroup/group aggregates. Opening carry-forward plus fines, socials, savings and loan returns, less loans taken, gives the closing carry-forward for the next meeting. The migration seeds the group cashbook with the non-voided ledger's net cash total and records the date the subgroup summary begins. The Chairperson and Treasurer also have a group-wide member-level cashbook and can view the individual transaction ledger.
+At each meeting, Subgroup Secretaries record attendance and meeting notes for each member account in their subgroup. Members marked present or excused can have their fine, social, savings and loan-return records updated; members marked absent are locked from other meeting transactions and assessed a KES 200 unpaid absence fine. The subgroup chairperson marks an outstanding fine paid from a cashbook meeting; the receipt is recorded as fine income in that payment week, not the week of the absence. Correcting an unpaid absence to present or excused voids the outstanding fine. Subgroup Chairpersons submit the week's totals; edits and clears remain in the revision/ledger audit history and flag submitted totals for resubmission. Approved expenses reduce the cash carry-forward and are included in submissions and reports. Opening carry-forward plus fines, socials, savings and loan returns, less loans taken and approved expenses, gives the closing carry-forward for the next meeting. The Chairperson and Treasurer also have an account-level group cashbook and can view the individual transaction ledger.
+
+Members may hold multiple numbered accounts within a subgroup and accounts in more than one subgroup. Contributions, attendance, loans, repayments and reports are tracked against the specific account. A loan application cannot exceed three times that account's savings. A member must clear any active loan before receiving another, and cannot receive another disbursement in the same Monday–Sunday week from another account or subgroup.
+
+Chairpersons can edit meeting details and reschedule meetings. Rescheduling recalculates cashbook carry-forwards while preserving the original timestamps on ledger transactions. A meeting can only be deleted if it has no attendance, minutes, subgroup records or financial activity; deleting or moving a future Thursday occurrence prevents that old occurrence from being automatically recreated.
+
+After a Subgroup Chairperson saves or clears a member account's meeting record, HSMS sends that member an SMS with the meeting date, subgroup, fine, social, savings, loan return, loan taken and total paid. The total paid excludes loan disbursements. Configure `GALATEXT_API_KEY`, `GALATEXT_API_URL`, `GALATEXT_SENDER_ID` and `GALATEXT_DEFAULT_COUNTRY_CODE` in the private `.env` file to enable delivery. The API URL defaults to `https://api.galatext.com`, and the default country code is `254`, so Kenyan numbers entered as `0712345678` or `712345678` are converted to the international format required by the integration. Galatext receives the recipient number without the leading plus sign. Use a sender ID approved for your Galatext account. SMS delivery requires an active Galatext account with sufficient SMS credits. If an SMS delivery error occurs, the member's financial record remains saved; correct the contact or configuration and save again to retry.
 
 
-After a Subgroup Chairperson saves or clears a member's meeting record, HSMS sends that member an SMS with the meeting date, subgroup, fine, social, savings, loan return, loan taken and total paid. The total paid excludes loan disbursements. Configure `GALATEXT_API_KEY`, `GALATEXT_API_URL`, `GALATEXT_SENDER_ID` and `GALATEXT_DEFAULT_COUNTRY_CODE` in the private `.env` file to enable delivery. The API URL defaults to `https://api.galatext.com`, and the default country code is `254`, so Kenyan numbers entered as `0712345678` or `712345678` are converted to the international format required by the integration. Galatext receives the recipient number without the leading plus sign. Use a sender ID approved for your Galatext account. SMS delivery requires an active Galatext account with sufficient SMS credits. If an SMS delivery error occurs, the member's financial record remains saved; correct the contact or configuration and save again to retry.
-
-
-The Financial Secretary and Subgroup Chairperson can choose a weekly, monthly, quarterly or yearly PDF report and select a date within that period. Group reports contain submitted subgroup totals only; subgroup reports contain the member-level records for the assigned subgroup.
+The Financial Secretary, group Chairperson and Subgroup Chairperson can choose a weekly, monthly, quarterly or yearly PDF report and select a date within that period. Group and subgroup report totals use submitted figures for the selected period; subgroup reports additionally include account-level detail for their assigned subgroup. If a subgroup has made changes since submitting, its report indicates that detail rows may show newer draft records. Receipts require separate Chairperson and Financial Secretary approvals. Receipt OCR runs locally using Tesseract; the default Docker image installs it. For a non-Docker host, install Tesseract and set `TESSERACT_PATH` to its executable. Uploaded receipt images and extracted text are reviewed and corrected by the approvers before approval; only dual-approved expenses post to the ledger and trigger subgroup SMS notifications. SMS errors are stored and can be retried from the expense audit page.
 
 Password fields include a show/hide control. Officer account creation also displays a live strength estimate; server-side password requirements remain enforced.
 
@@ -80,7 +86,7 @@ The ledger is the authoritative financial audit trail. Corrections void the supe
 
 Chairpersons can deactivate or delete other officer accounts and can reset an officer's password. Passwords are stored as bcrypt hashes and cannot be viewed or recovered; a reset creates a new password and signs out the target account's existing sessions.
 
-To clear financial test data while preserving accounts, members, meetings, attendance and subgroup meeting notes, run `npm run reset-financial-test-data` with `CONFIRM_FINANCIAL_DATA_RESET=YES` set in the environment. This permanently deletes loans, repayments, schedules, contributions, transactions, cashbooks, subgroup submissions and financial revision records, and resets registration-fee totals and the opening balance.
+To clear financial test data while preserving accounts, members, meetings, attendance and subgroup meeting notes, run `npm run reset-financial-test-data` with `CONFIRM_FINANCIAL_DATA_RESET=YES` set in the environment. This permanently deletes loans, repayments, schedules, contributions, transactions, cashbooks, subgroup submissions and financial revision records, resets registration-fee payments and the opening balance, and unassigns members who then have an unpaid registration-fee balance.
 
 ## Deployment
 
@@ -110,9 +116,12 @@ app.js                 Express routes, authorization and business logic
 database.sql           MySQL schema, indexes and default group settings
 scripts/create-admin.js Interactive first-chairperson setup
 scripts/migrate-meeting-finance.js Existing database migration for meeting and subgroup cashbooks
+scripts/migrate-meeting-management.js Existing database migration for canceling weekly meeting occurrences
+scripts/migrate-registration-fees.js Existing database migration for registration-fee eligibility
 src/db.js              mysql2 connection pool
 src/mysql-session-store.js MySQL-backed express-session store
 src/meeting-cashbook.js Thursday schedule and cash arithmetic helpers
+src/registration-fee.js Registration-fee completion and remaining-balance calculations
 src/subgroup-cashbook.js Group aggregation and cash carry-forward calculations
 views/                 EJS server-rendered pages and shared layout
 public/                Custom responsive CSS and small vanilla JS helpers

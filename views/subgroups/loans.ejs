@@ -9,7 +9,7 @@
     <div class="panel-heading"><div><span class="eyebrow">Subgroup loans</span><h2>Applications & balances</h2></div></div>
     <% if (loans.length) { %>
       <div class="loan-list"><% loans.forEach((loan) => { %><article class="loan-card">
-        <div class="loan-card-head"><div><strong><%= loan.full_name %></strong><small>Applied <%= new Date(loan.application_date).toLocaleDateString() %> · <%= loan.term_months %> months</small></div><span class="status-badge status-<%= loan.status %>"><%= loan.status %></span></div>
+        <div class="loan-card-head"><div><strong><%= loan.full_name %> · Account <%= loan.account_label %></strong><small>Applied <%= new Date(loan.application_date).toLocaleDateString() %> · <%= loan.term_months %> months</small></div><span class="status-badge status-<%= loan.status %>"><%= loan.status %></span></div>
         <p class="loan-purpose"><%= loan.purpose %></p>
         <div class="loan-numbers"><span><small>Principal</small><strong><%= currency %> <%= Number(loan.amount).toLocaleString('en', { minimumFractionDigits: 2 }) %></strong></span><span><small>Outstanding</small><strong><%= currency %> <%= Number(loan.balance).toLocaleString('en', { minimumFractionDigits: 2 }) %></strong></span><span><small>Interest</small><strong><%= Number(loan.interest_rate).toFixed(2) %>% p.a.</strong></span></div>
         <div class="loan-actions">
@@ -26,7 +26,7 @@
   <form class="panel form-panel" action="/subgroup/loans" method="post">
     <input type="hidden" name="_csrf" value="<%= csrfToken %>"><span class="eyebrow">Member loan request</span><h2>Record application</h2>
     <p class="muted small-copy">The group rate is <strong><%= Number(defaultRate).toFixed(2) %>% per year</strong>. Approved loans are disbursed from an available meeting cashbook.</p>
-    <div class="form-field"><label for="member_id">Subgroup member <span class="required">*</span></label><select id="member_id" name="member_id" required><option value="">Choose a member</option><% members.forEach((member) => { %><option value="<%= member.id %>"><%= member.full_name %></option><% }) %></select></div>
+    <div class="form-field"><label for="account_id">Member account <span class="required">*</span></label><select id="account_id" name="account_id" required><option value="">Choose an account</option><% members.forEach((member) => { %><option value="<%= member.account_id %>"><%= member.full_name %> · Account <%= member.account_label %></option><% }) %></select></div>
     <div class="form-field"><label for="amount">Amount (<%= currency %>) <span class="required">*</span></label><input id="amount" name="amount" type="number" min="0.01" max="9999999999" step="0.01" required></div>
     <div class="form-field"><label for="term_months">Repayment term</label><select id="term_months" name="term_months"><% [3, 6, 9, 12, 18, 24, 36].forEach((term) => { %><option value="<%= term %>" <%= Number(defaultTerm) === term ? 'selected' : '' %>><%= term %> months</option><% }) %></select></div>
     <div class="form-field"><label for="purpose">Purpose <span class="required">*</span></label><textarea id="purpose" name="purpose" rows="3" maxlength="500" required></textarea></div>

@@ -32,13 +32,15 @@ function calculateCashSummary(openingBalance, totals) {
   const openingCents = toCents(openingBalance);
   const collectionCents = cashCategories.reduce((total, category) => total + toCents(totals[category]), 0);
   const disbursedCents = toCents(totals.loan_disbursement);
-  const availableCents = openingCents + collectionCents;
+  const expensesCents = toCents(totals.expense);
+  const availableCents = openingCents + collectionCents - expensesCents;
   return {
     ...summary,
     opening_balance: fromCents(openingCents),
     current_collections: fromCents(collectionCents),
     cash_available: fromCents(availableCents),
     loans_disbursed: fromCents(disbursedCents),
+    expenses: fromCents(expensesCents),
     closing_balance: fromCents(availableCents - disbursedCents)
   };
 }

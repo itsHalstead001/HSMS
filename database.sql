@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS members (
   join_date DATE NOT NULL,
   status ENUM('active', 'inactive') NOT NULL DEFAULT 'active',
   registration_fee_paid DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  registration_fee_due DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
@@ -62,6 +63,23 @@ CREATE TABLE IF NOT EXISTS members (
   KEY idx_members_subgroup_status (subgroup_code, status),
   CONSTRAINT fk_members_subgroup FOREIGN KEY (subgroup_code)
     REFERENCES subgroups (code) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS member_accounts (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  member_id BIGINT UNSIGNED NOT NULL,
+  subgroup_code CHAR(1) NOT NULL,
+  account_number SMALLINT UNSIGNED NOT NULL,
+  account_label VARCHAR(24) NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_member_account_number (member_id, subgroup_code, account_number),
+  UNIQUE KEY uq_member_account_label (member_id, subgroup_code, account_label),
+  KEY idx_member_accounts_subgroup (subgroup_code, member_id),
+  CONSTRAINT fk_member_account_member FOREIGN KEY (member_id)
+    REFERENCES members (id) ON DELETE RESTRICT,
+  CONSTRAINT fk_member_account_subgroup FOREIGN KEY (subgroup_code)
+    REFERENCES subgroups (code) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -74,6 +92,7 @@ CREATE TABLE IF NOT EXISTS transactions (
   transaction_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   description VARCHAR(500) NOT NULL,
   related_id BIGINT UNSIGNED NULL,
+  account_id BIGINT UNSIGNED NULL,
   meeting_id BIGINT UNSIGNED NULL,
   created_by BIGINT UNSIGNED NULL,
   is_voided BOOLEAN NOT NULL DEFAULT FALSE,
@@ -85,6 +104,8 @@ CREATE TABLE IF NOT EXISTS transactions (
   KEY idx_transactions_meeting_type (meeting_id, transaction_type),
   CONSTRAINT fk_transactions_user FOREIGN KEY (created_by)
     REFERENCES users (id) ON DELETE SET NULL,
+  CONSTRAINT fk_transactions_account FOREIGN KEY (account_id)
+    REFERENCES member_accounts (id) ON DELETE RESTRICT,
   CONSTRAINT chk_transactions_amount CHECK (amount > 0)
 ) ENGINE=InnoDB;
 
@@ -92,6 +113,7 @@ CREATE TABLE IF NOT EXISTS contributions (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   member_id BIGINT UNSIGNED NOT NULL,
   amount DECIMAL(12,2) NOT NULL,
+  account_id BIGINT UNSIGNED NULL,
   category ENUM('registration_fee', 'fine', 'social', 'savings') NOT NULL DEFAULT 'savings',
   contribution_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   transaction_id BIGINT UNSIGNED NOT NULL,
@@ -101,6 +123,8 @@ CREATE TABLE IF NOT EXISTS contributions (
   KEY idx_contributions_category_date (category, contribution_date),
   CONSTRAINT fk_contributions_member FOREIGN KEY (member_id)
     REFERENCES members (id) ON DELETE RESTRICT,
+  CONSTRAINT fk_contributions_account FOREIGN KEY (account_id)
+    REFERENCES member_accounts (id) ON DELETE RESTRICT,
   CONSTRAINT fk_contributions_transaction FOREIGN KEY (transaction_id)
     REFERENCES transactions (id) ON DELETE RESTRICT,
   CONSTRAINT chk_contributions_amount CHECK (amount > 0)
@@ -109,6 +133,7 @@ CREATE TABLE IF NOT EXISTS contributions (
 CREATE TABLE IF NOT EXISTS loans (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   member_id BIGINT UNSIGNED NOT NULL,
+  account_id BIGINT UNSIGNED NULL,
   amount DECIMAL(12,2) NOT NULL,
   interest_rate DECIMAL(7,4) NOT NULL,
   term_months SMALLINT UNSIGNED NOT NULL,
@@ -126,6 +151,8 @@ CREATE TABLE IF NOT EXISTS loans (
   KEY idx_loans_status (status),
   CONSTRAINT fk_loans_member FOREIGN KEY (member_id)
     REFERENCES members (id) ON DELETE RESTRICT,
+  CONSTRAINT fk_loans_account FOREIGN KEY (account_id)
+    REFERENCES member_accounts (id) ON DELETE RESTRICT,
   CONSTRAINT fk_loans_approver FOREIGN KEY (approved_by)
     REFERENCES users (id) ON DELETE SET NULL,
   CONSTRAINT chk_loans_amount CHECK (amount > 0),
@@ -183,6 +210,15 @@ CREATE TABLE IF NOT EXISTS meetings (
     REFERENCES users (id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS meeting_occurrence_cancellations (
+  meeting_date DATE NOT NULL,
+  cancelled_by BIGINT UNSIGNED NULL,
+  cancelled_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (meeting_date),
+  CONSTRAINT fk_meeting_occurrence_cancellation_user
+    FOREIGN KEY (cancelled_by) REFERENCES users (id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS meeting_cashbooks (
   meeting_id BIGINT UNSIGNED NOT NULL,
   opening_balance DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -206,6 +242,7 @@ CREATE TABLE IF NOT EXISTS subgroup_cashbook_submissions (
   savings DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   loan_return DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   loan_taken DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  expenses DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   submitted_by BIGINT UNSIGNED NULL,
   submitted_at DATETIME NULL,
   pending_changes BOOLEAN NOT NULL DEFAULT FALSE,
@@ -221,7 +258,8 @@ CREATE TABLE IF NOT EXISTS subgroup_cashbook_submissions (
   CONSTRAINT fk_subgroup_cashbook_user FOREIGN KEY (submitted_by)
     REFERENCES users (id) ON DELETE SET NULL,
   CONSTRAINT chk_subgroup_cashbook_amounts CHECK (
-    fines >= 0 AND socials >= 0 AND savings >= 0 AND loan_return >= 0 AND loan_taken >= 0
+    fines >= 0 AND socials >= 0 AND savings >= 0 AND loan_return >= 0
+      AND loan_taken >= 0 AND expenses >= 0
   )
 ) ENGINE=InnoDB;
 
@@ -229,6 +267,7 @@ CREATE TABLE IF NOT EXISTS subgroup_member_meeting_records (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   meeting_id BIGINT UNSIGNED NOT NULL,
   member_id BIGINT UNSIGNED NOT NULL,
+  account_id BIGINT UNSIGNED NULL,
   subgroup_code CHAR(1) NOT NULL,
   fine DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   social DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -238,12 +277,15 @@ CREATE TABLE IF NOT EXISTS subgroup_member_meeting_records (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
-  UNIQUE KEY uq_subgroup_member_meeting (meeting_id, member_id),
+  UNIQUE KEY uq_subgroup_account_meeting (meeting_id, account_id),
+  KEY idx_subgroup_records_meeting (meeting_id),
   KEY idx_subgroup_member_records (subgroup_code, meeting_id),
   CONSTRAINT fk_subgroup_member_record_meeting FOREIGN KEY (meeting_id)
     REFERENCES meetings (id) ON DELETE CASCADE,
   CONSTRAINT fk_subgroup_member_record_member FOREIGN KEY (member_id)
     REFERENCES members (id) ON DELETE RESTRICT,
+  CONSTRAINT fk_subgroup_member_record_account FOREIGN KEY (account_id)
+    REFERENCES member_accounts (id) ON DELETE RESTRICT,
   CONSTRAINT fk_subgroup_member_record_subgroup FOREIGN KEY (subgroup_code)
     REFERENCES subgroups (code) ON DELETE RESTRICT,
   CONSTRAINT fk_subgroup_member_record_user FOREIGN KEY (updated_by)
@@ -257,6 +299,7 @@ CREATE TABLE IF NOT EXISTS subgroup_member_meeting_revisions (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   meeting_id BIGINT UNSIGNED NOT NULL,
   member_id BIGINT UNSIGNED NOT NULL,
+  account_id BIGINT UNSIGNED NULL,
   subgroup_code CHAR(1) NOT NULL,
   fine DECIMAL(12,2) NOT NULL,
   social DECIMAL(12,2) NOT NULL,
@@ -270,6 +313,8 @@ CREATE TABLE IF NOT EXISTS subgroup_member_meeting_revisions (
     REFERENCES meetings (id) ON DELETE CASCADE,
   CONSTRAINT fk_subgroup_member_revision_member FOREIGN KEY (member_id)
     REFERENCES members (id) ON DELETE RESTRICT,
+  CONSTRAINT fk_subgroup_member_revision_account FOREIGN KEY (account_id)
+    REFERENCES member_accounts (id) ON DELETE RESTRICT,
   CONSTRAINT fk_subgroup_member_revision_subgroup FOREIGN KEY (subgroup_code)
     REFERENCES subgroups (code) ON DELETE RESTRICT,
   CONSTRAINT fk_subgroup_member_revision_user FOREIGN KEY (changed_by)
@@ -300,6 +345,7 @@ CREATE TABLE IF NOT EXISTS subgroup_cashbook_revisions (
   savings DECIMAL(12,2) NOT NULL,
   loan_return DECIMAL(12,2) NOT NULL,
   loan_taken DECIMAL(12,2) NOT NULL,
+  expenses DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   submitted_by BIGINT UNSIGNED NULL,
   revised_by BIGINT UNSIGNED NULL,
   revised_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -363,24 +409,68 @@ VALUES
 ON DUPLICATE KEY UPDATE
   subgroup_code = VALUES(subgroup_code);
 
+CREATE TABLE IF NOT EXISTS subgroup_expenses (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  meeting_id BIGINT UNSIGNED NOT NULL,
+  subgroup_code CHAR(1) NOT NULL,
+  amount DECIMAL(12,2) NOT NULL,
+  description VARCHAR(500) NOT NULL,
+  extracted_text MEDIUMTEXT NOT NULL,
+  original_name VARCHAR(255) NOT NULL,
+  stored_name VARCHAR(255) NOT NULL,
+  mime_type VARCHAR(120) NOT NULL,
+  file_size BIGINT UNSIGNED NOT NULL,
+  submitted_by BIGINT UNSIGNED NULL,
+  chairperson_approved_by BIGINT UNSIGNED NULL,
+  chairperson_approved_at DATETIME NULL,
+  financial_secretary_approved_by BIGINT UNSIGNED NULL,
+  financial_secretary_approved_at DATETIME NULL,
+  transaction_id BIGINT UNSIGNED NULL,
+  status ENUM('pending', 'approved', 'rejected') NOT NULL DEFAULT 'pending',
+  sms_status ENUM('not_sent', 'sent', 'failed') NOT NULL DEFAULT 'not_sent',
+  sms_error VARCHAR(500) NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_subgroup_expenses_meeting (meeting_id, subgroup_code, status),
+  CONSTRAINT fk_subgroup_expense_meeting FOREIGN KEY (meeting_id)
+    REFERENCES meetings (id) ON DELETE RESTRICT,
+  CONSTRAINT fk_subgroup_expense_subgroup FOREIGN KEY (subgroup_code)
+    REFERENCES subgroups (code) ON DELETE RESTRICT,
+  CONSTRAINT fk_subgroup_expense_submitter FOREIGN KEY (submitted_by)
+    REFERENCES users (id) ON DELETE SET NULL,
+  CONSTRAINT fk_subgroup_expense_chair FOREIGN KEY (chairperson_approved_by)
+    REFERENCES users (id) ON DELETE SET NULL,
+  CONSTRAINT fk_subgroup_expense_finsec FOREIGN KEY (financial_secretary_approved_by)
+    REFERENCES users (id) ON DELETE SET NULL,
+  CONSTRAINT fk_subgroup_expense_transaction FOREIGN KEY (transaction_id)
+    REFERENCES transactions (id) ON DELETE RESTRICT,
+  CONSTRAINT chk_subgroup_expense_amount CHECK (amount > 0)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS attendance (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   meeting_id BIGINT UNSIGNED NOT NULL,
   member_id BIGINT UNSIGNED NOT NULL,
+  account_id BIGINT UNSIGNED NULL,
   status ENUM('present', 'absent', 'excused') NOT NULL DEFAULT 'present',
   PRIMARY KEY (id),
-  UNIQUE KEY uq_attendance_meeting_member (meeting_id, member_id),
+  UNIQUE KEY uq_attendance_meeting_account (meeting_id, account_id),
+  KEY idx_attendance_meeting (meeting_id),
   KEY idx_attendance_member (member_id),
   CONSTRAINT fk_attendance_meeting FOREIGN KEY (meeting_id)
     REFERENCES meetings (id) ON DELETE CASCADE,
   CONSTRAINT fk_attendance_member FOREIGN KEY (member_id)
-    REFERENCES members (id) ON DELETE RESTRICT
+    REFERENCES members (id) ON DELETE RESTRICT,
+  CONSTRAINT fk_attendance_account FOREIGN KEY (account_id)
+    REFERENCES member_accounts (id) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS attendance_fines (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   absence_meeting_id BIGINT UNSIGNED NOT NULL,
   member_id BIGINT UNSIGNED NOT NULL,
+  account_id BIGINT UNSIGNED NULL,
   subgroup_code CHAR(1) NOT NULL,
   amount DECIMAL(12,2) NOT NULL DEFAULT 200.00,
   status ENUM('unpaid', 'paid', 'voided') NOT NULL DEFAULT 'unpaid',
@@ -392,13 +482,15 @@ CREATE TABLE IF NOT EXISTS attendance_fines (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
-  UNIQUE KEY uq_attendance_fine_assessment (absence_meeting_id, member_id),
+  UNIQUE KEY uq_attendance_fine_assessment (absence_meeting_id, account_id),
   KEY idx_attendance_fines_due (subgroup_code, status, absence_meeting_id),
   CONSTRAINT fk_attendance_fine_attendance
-    FOREIGN KEY (absence_meeting_id, member_id)
-    REFERENCES attendance (meeting_id, member_id) ON DELETE CASCADE,
+    FOREIGN KEY (absence_meeting_id, account_id)
+    REFERENCES attendance (meeting_id, account_id) ON DELETE CASCADE,
   CONSTRAINT fk_attendance_fine_subgroup
     FOREIGN KEY (subgroup_code) REFERENCES subgroups (code) ON DELETE RESTRICT,
+  CONSTRAINT fk_attendance_fine_account
+    FOREIGN KEY (account_id) REFERENCES member_accounts (id) ON DELETE RESTRICT,
   CONSTRAINT fk_attendance_fine_paid_meeting
     FOREIGN KEY (paid_meeting_id) REFERENCES meetings (id) ON DELETE SET NULL,
   CONSTRAINT fk_attendance_fine_assessed_user
